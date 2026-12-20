@@ -30,6 +30,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # ---------------------------------------------------------------------------
 # 基础环境：Windows 控制台强制 UTF-8（无法编码的字符替换而非崩溃）
@@ -70,10 +71,22 @@ def fail(msg: str) -> None:
 # ---------------------------------------------------------------------------
 try:
     sys.path.insert(0, str(SCRIPTS_DIR))
-    from common import find_tool, redact_text_urls, redact_url  # type: ignore
+    from common import bili_part, find_tool, redact_text_urls, redact_url  # type: ignore
 except Exception:  # pragma: no cover - 兜底分支
     import re
     from urllib.parse import urlsplit, urlunsplit
+
+    def bili_part(url):
+        from urllib.parse import parse_qs
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        if host == "bilibili.com" or host.endswith(".bilibili.com"):
+            values = parse_qs(parts.query, keep_blank_values=True).get("p")
+            if values:
+                if len(values) != 1 or not re.fullmatch(r"[1-9][0-9]{0,8}", values[0]):
+                    raise ValueError("链接中的分 P 参数无效")
+                return values[0]
+        return None
 
     def find_tool(name):
         """先 <SKILL>/tools/<name>.exe，再 PATH；找不到返回 None。"""
@@ -268,6 +281,16 @@ def scan_captions(out_dir: Path, media: Path | None, manual_langs: set,
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+def check_downloaded_part(url, info, expected):
+    """仅在平台返回了明确分 P 标识时执行核对，防止写入错误的缓存键。"""
+    host = (urlsplit(url).hostname or "").lower()
+    if not (host == "bilibili.com" or host.endswith(".bilibili.com")):
+        return
+    match = re.search(r"_p(\d+)$", str((info or {}).get("id", "")), re.I)
+    if match and int(match[1]) != int(expected):
+        fail("返回的分 P 与所选集数不一致，已停止处理")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         description="用 yt_dlp 下载视频(mp4)/音频(m4a)与字幕(vtt)到指定目录。",
@@ -278,12 +301,19 @@ def main(argv=None) -> int:
                     help="只下载音轨并转换为 m4a（仍会按规则下载字幕）")
     ap.add_argument("--max-height", type=int, default=720,
                     help="视频流最大高度（像素），超限自动降档，最终兜底 best")
-    ap.add_argument("--item", default="1",
+    ap.add_argument("--item", default=None,
                     help="多P/播放列表选集：'3'（单集）、'3-7'（闭区间）、'all'（全部）；"
                          "区间/all 本趟只下第一集，逐集循环由编排层负责")
     ap.add_argument("--no-captions", action="store_true",
                     help="不下载任何字幕（captions 返回空列表）")
     args = ap.parse_args(argv)
+    try:
+        part = bili_part(args.url)
+    except ValueError as exc:
+        fail(str(exc))
+    if part and args.item is not None and args.item != part:
+        fail("链接中的分 P 与选集不一致，请移除链接中的 p 参数后重新选集")
+    args.item = args.item or part or "1"
 
     try:
         import yt_dlp  # 延迟导入：未安装不影响其他脚本
@@ -336,6 +366,12 @@ def main(argv=None) -> int:
                 f"{entry_desc}")
         info = entries[idx]  # 之后阶段全部按单集处理
 
+    elif part:
+        downloaded_item = int(part)
+    elif args.item not in ("1", "all"):
+        fail("链接只解析到单个视频，无法确认指定集数，请使用合集链接")
+    check_downloaded_part(args.url, info, downloaded_item or 1)
+
     manual_langs = set((info.get("subtitles") or {}).keys())
     auto_langs = set((info.get("automatic_captions") or {}).keys())
 
@@ -371,6 +407,7 @@ def main(argv=None) -> int:
         detail = redact_text_urls(str(e).replace(args.url, safe_url))
         fail(f"下载失败: {type(e).__name__}: {detail}")
 
+    check_downloaded_part(args.url, info2, downloaded_item or 1)
     media = resolve_media_path(info2 or info, out_dir, args.audio_only, since)
     if media is None:
         fail("下载结束但未在输出目录找到媒体文件")

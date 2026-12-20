@@ -182,8 +182,9 @@ def dedup_cues(cues):
         lines = _clean_cue_lines(buf)
         if not lines:
             continue
+        adjacent = bool(segs) and 0 <= start - segs[-1]["start"] and start <= segs[-1]["end"] + 0.25
         # 规则 1：滚动重复（YouTube 自动字幕典型形态：重复上一行 + 追加新行）
-        if segs and lines and segs[-1]["_last_line"] == lines[0]:
+        if adjacent and lines and segs[-1]["_last_line"] == lines[0]:
             lines = lines[1:]
         if not lines:
             # 整个 cue 都是重复内容：仅延长上一段结束时间
@@ -191,7 +192,7 @@ def dedup_cues(cues):
             continue
         text = " ".join(lines).strip()
         # 规则 2：相同文本连续块合并
-        if segs and segs[-1]["text"] == text:
+        if adjacent and segs[-1]["text"] == text:
             segs[-1]["end"] = max(segs[-1]["end"], end)
             segs[-1]["_last_line"] = lines[-1]
             continue
@@ -461,6 +462,11 @@ def segment_json_record(segment):
     return record
 
 
+def _display_time(seconds):
+    whole, ms = divmod(max(0, round(seconds * 1000)), 1000)
+    return fmt_ts(whole) + (f".{ms:03d}" if ms else "")
+
+
 def write_outputs(segs, out_dir):
     """写 transcript.srt / transcript.txt / transcript.json，返回三路径。"""
     srt_path = out_dir / "transcript.srt"
@@ -475,7 +481,7 @@ def write_outputs(segs, out_dir):
 
     # segment 级纯文本：每行 `[MM:SS] 文本`（≥1 小时 HH:MM:SS）
     txt_path.write_text(
-        "".join(f"[{fmt_ts(s['start'])}] {s['text']}\n" for s in segs),
+        "".join(f"[{_display_time(s['start'])}] {s['text']}\n" for s in segs),
         encoding="utf-8",
     )
 

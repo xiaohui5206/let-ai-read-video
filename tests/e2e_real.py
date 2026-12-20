@@ -7,8 +7,8 @@
 用 ffmpeg lavfi 现场造短媒体，起真实 webui 服务走 HTTP 全流程，覆盖 C01-C08
 关键验收点：产物级状态（有声/无音轨/纯音频）、自定义间隔帧数、去重口径与恢复、
 关键字补帧 manifest 同步与幂等、任务持久化（重启 interrupted）。
-需要 tools/ 或 PATH 里的 ffmpeg/ffprobe 与可用的 faster-whisper（转写用 tiny 之外
-的默认 small；无模型时会首次下载）。产物/历史库均在专用临时目录，跑完统一清理。
+需要 tools/ 或 PATH 里的 ffmpeg/ffprobe。完整测试需要 faster-whisper 和 small 模型。
+缺少转写包时验证部分完成路径。产物和历史库均在专用临时目录。
 """
 from __future__ import annotations
 
@@ -66,12 +66,28 @@ def history_records(root):
     db = root / ".webui_jobs.db"
     if not db.is_file():
         return []
-    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
+    from contextlib import closing
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         return conn.execute("SELECT job_id,status FROM jobs ORDER BY job_id").fetchall()
 
 
 def main():
     common.setup_stdio()   # Windows 控制台 UTF-8（✓/✗ 标记需要）
+    import importlib.util
+    asr = importlib.util.find_spec("faster_whisper") is not None
+    if not asr:
+        print("SKIP: 缺少 faster-whisper，改测转写失败时的独立抽帧和重启恢复")
+
+    def check_text(label, result):
+        art = result["artifacts"]["transcript"]
+        if not asr:
+            check(label + " 转写失败有明确原因", art["status"] == "failed" and art.get("reason"), str(art))
+            return
+        path = result.get("transcript_txt")
+        valid = path and Path(path).is_file()
+        expected = "succeeded" if valid and Path(path).stat().st_size else "empty"
+        check(label + " 文字稿状态与内容一致", valid and art["status"] == expected, str(art))
+
     ff = common.find_tool("ffmpeg")
     if not ff:
         print("SKIP: 未找到 ffmpeg")
@@ -144,10 +160,11 @@ def main():
         info = wait_job(jid)
         r = info["results"][0]
         created_runs.append(r["run_dir"])
-        check("A 整体 done", info["status"] == "done", info["status"])
-        check("A 文字稿 succeeded",
-              r["artifacts"]["transcript"]["status"] == "succeeded",
-              str(r["artifacts"]["transcript"]))
+        expected_a = "done" if asr else "partial"
+        check("A 整体 " + expected_a, info["status"] == expected_a, info.get("error"))
+        check_text("A", r)
+        if not r.get("frames_json"):
+            raise RuntimeError("A 缺少帧索引，详见产物状态 " + str(r.get("artifacts")))
         check("A 关键帧 succeeded",
               r["artifacts"]["frames"]["status"] == "succeeded")
         fj = Path(r["frames_json"])
@@ -174,7 +191,7 @@ def main():
             [{"start": 6.5, "end": 7.5, "text": "你好世界"}]), encoding="utf-8")
         jid_a = jid
         kjob = webui.Job("single", [str(av)], True, True, keywords=["你好"])
-        kjob.results = [dict(r)]
+        kjob.results = [dict(r, transcript_error=None)]
         webui.keyword_lock_frames(kjob)
         kw = kjob.results[0].get("keyword", {})
         check("关键字命中 1 处、新增 1 帧",
@@ -196,7 +213,7 @@ def main():
         kw_passes2 = [p for p in manifest2["frames"]["passes"] if p.get("pass_id") == "kw1"]
         check("关键字重跑幂等（added=0、count 不变、kw1 不重复）",
               kw2.get("added") == 0 and manifest2["frames"]["count"] == 5
-              and len(kw_passes2) == 1,
+              and len(kw_passes2) == 1 and kw_passes2[0]["count"] == 1,
               f"added={kw2.get('added')} count={manifest2['frames']['count']} "
               f"passes={len(kw_passes2)}")
 
@@ -228,8 +245,7 @@ def main():
         info = wait_job(jid)
         r = info["results"][0]
         created_runs.append(r["run_dir"])
-        check("C 文字稿 succeeded", r["artifacts"]["transcript"]["status"] == "succeeded",
-              str(r["artifacts"]["transcript"]))
+        check_text("C", r)
         check("C 关键帧 skipped:无视频流",
               r["artifacts"]["frames"]["status"] == "skipped"
               and r["artifacts"]["frames"]["reason"] == "无视频流",
@@ -322,7 +338,10 @@ def main():
         # 用任务 A 的行验证重启后产物仍可预览（真实文件存在性）
         row_a = next((j for j in listing2["jobs"] if j["job_id"] == jid_a), None)
         tt = row_a and row_a.get("results") and row_a["results"][0].get("transcript_txt")
-        if tt and Path(tt).is_file():
+        if not asr:
+            check("重启后部分完成任务仍有可预览的帧", row_a and row_a["status"] == "partial"
+                  and row_a["results"][0]["availability"]["frames"])
+        elif tt and Path(tt).is_file():
             with urllib.request.urlopen(
                     f"http://127.0.0.1:{port2}/api/files?path="
                     + urllib.parse.quote(tt), timeout=10) as resp:

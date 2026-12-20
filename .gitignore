@@ -16,3 +16,8 @@ cookies.txt
 *.cookies.txt
 *.log
 .pytest_cache/
+
+# 本机历史与导出的数据库副本
+*.db
+*.db-*
+history-copy/

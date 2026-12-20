@@ -7,3 +7,8 @@
 *.bat   text eol=crlf
 *.json  text eol=lf
 SHA256SUMS.txt text eol=lf
+.gitattributes text eol=lf
+.gitignore text eol=lf
+*.vtt text eol=lf
+LICENSE text eol=lf
+NOTICE text eol=lf

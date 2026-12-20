@@ -860,7 +860,8 @@ class KeptCopyAndManifestTests(unittest.TestCase):
             kw_passes = [p for p in manifest["frames"]["passes"]
                          if p.get("pass_id") == "kw1"]
             self.assertEqual(len(kw_passes), 1)          # upsert 不重复
-            self.assertEqual(kw_passes[0]["count"], 0)   # 重跑如实记录 added=0
+            self.assertEqual(kw_passes[0]["count"], 1)
+            self.assertEqual(kw_passes[0]["added_count"], 0)
             self.assertEqual(kw_passes[0]["keyword"], "你好")
             self.assertEqual(manifest["frames"]["base_count"], 2)   # base 轮不动
 

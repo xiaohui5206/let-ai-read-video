@@ -25,7 +25,7 @@ from pathlib import Path
 RESULT_PREFIX = "RESULT_JSON: "
 RELATIONS = ("supports", "complements", "contradicts", "unrelated", "insufficient")
 VISUAL_CUE_RE = re.compile(
-    r"(看这里|如图|图中|屏幕|画面|代码|公式|表格|曲线|左边|右边|上方|下方|"
+    r"(看这里|看图|如图|图中|屏幕|画面|代码|公式|表格|曲线|左边|右边|上方|下方|"
     r"点击|拖动|演示|look at|as shown|on screen|this (?:chart|figure|code)|"
     r"left side|right side|click|drag)",
     flags=re.IGNORECASE,
@@ -169,10 +169,11 @@ def prepare_units(transcript: list[dict], frames: list[dict], window: float,
         needs_attention = (
             not in_window_times
             or gap > attention_gap
-            or (bool(cue_matches) and not any(
-                min(abs(frame_t - segment["start"]) for segment in segments) <= 2.0
-                for frame_t in in_window_times
-            ))
+            or any(
+                VISUAL_CUE_RE.search(segment["text"])
+                and not any(abs(t - segment["start"]) <= 2.0 for t in in_window_times)
+                for segment in segments
+            )
         )
         units.append({
             "id": f"w{index:04d}",

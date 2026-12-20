@@ -26,7 +26,76 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+import common
+
 DB_NAME = ".webui_jobs.db"
+
+
+def safe_params(params):
+    """历史和 API 只暴露可重放的普通地址。其余链接须由用户重新提供。"""
+    if not isinstance(params, dict):
+        return None
+    out = dict(params)
+
+    def clean(value):
+        if isinstance(value, dict):
+            return {**value, "url": clean(value.get("url", ""))}
+        if not isinstance(value, str) or not value.lower().startswith(("http://", "https://")):
+            return value
+        address = common.redact_url(value)
+        try:
+            parts = urlsplit(value)
+            part = common.bili_part(value)
+            if part:
+                address += "?p=" + part
+            if (parts.username is not None or parts.fragment or
+                    any(k.lower() not in _TRACKING_PARAMS and not (part and k == "p")
+                        for k, v in parse_qsl(parts.query, keep_blank_values=True))):
+                out["requires_url"] = True
+        except ValueError:
+            out["requires_url"] = True
+        return address
+
+    if "url" in out:
+        out["url"] = clean(out["url"])
+    if isinstance(out.get("urls"), list):
+        out["urls"] = [clean(u) for u in out["urls"]]
+    return out
+
+
+def safe_history(row):
+    """旧记录只在读取时脱敏，避免自动重写用户已有数据库。"""
+    row = dict(row)
+    row["params"] = safe_params(row.get("params"))
+    key = row.get("media_key")
+    if key and "://" in key:
+        row["media_key"] = "legacy:" + hashlib.sha256(key.encode()).hexdigest()
+    for field in ("logs", "results", "error", "progress"):
+        if row.get(field):
+            row[field] = scrub(row[field])
+    return row
+
+
+def scrub(value):
+    if isinstance(value, str):
+        return common.redact_text_urls(value)
+    if isinstance(value, list):
+        return [scrub(v) for v in value]
+    if isinstance(value, dict):
+        return {k: scrub(v) for k, v in value.items()}
+    return value
+
+
+def acquire_runs_lock(root):
+    """同一 runs 目录只允许一个服务，进程退出后 SQLite 自动释放锁。"""
+    root.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(root / ".webui_instance.lock", timeout=0)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    except Exception:
+        db.close()
+        raise
+    return db
 
 
 def now_iso():
@@ -112,7 +181,7 @@ class JobStore:
                 d[key] = json.loads(d[key]) if d.get(key) else None
             except (TypeError, json.JSONDecodeError):
                 d[key] = None
-        return d
+        return safe_history(d)
 
     # ---- media_cache 表 ----
 
@@ -147,15 +216,18 @@ def _kill_tree(proc):
         return
     if os.name == "nt":
         try:
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                           capture_output=True, timeout=15)
+            result = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                                    capture_output=True, timeout=15)
+            if result.returncode == 0:
+                return
         except (OSError, subprocess.TimeoutExpired):
             pass
-    else:
-        try:
+    # taskkill 不可用或被限制时，仍可通过 Popen 持有的句柄取消本任务的直接子进程。
+    try:
+        if proc.poll() is None:
             proc.kill()
-        except OSError:
-            pass
+    except OSError:
+        pass
 
 
 class Scheduler:
@@ -255,10 +327,9 @@ def media_key(input_value, item=None):
     """同源媒体缓存键（T03）。
 
     - B站链接：BV 号 + 分P（不同分P不同键，不串结果）；
-    - 普通 URL：去跟踪参数、保留内容参数的规范化 URL（**不是脱敏 URL**——
-      脱敏会丢内容参数导致不同视频误合并）；
+    - 普通 URL 只存规范化地址的 SHA-256，保留内容参数差异。
     - 本地文件：路径 + mtime + size（内容变化键随之变化）；
-    - B站缓存目录：路径 + 所有 .m4s 相对路径、大小与纳秒修改时间指纹。
+    - B 站缓存目录按路径、媒体与元数据的相对路径、大小和纳秒修改时间区分。
     """
     s = str(input_value).strip()
     if s.lower().startswith(("http://", "https://")):
@@ -267,29 +338,31 @@ def media_key(input_value, item=None):
         m = _BV_RE.search(parts.path) if host == "bilibili.com" or host.endswith(".bilibili.com") else None
         if m:
             key = "bili:" + m.group(1)
-            query = dict(parse_qsl(parts.query, keep_blank_values=True))
-            item = item or query.get("p") or "1"
+            item = item or common.bili_part(s) or "1"
         else:
             try:
                 parts = urlsplit(s)
                 qs = sorted((k, v) for k, v in
                             parse_qsl(parts.query, keep_blank_values=True)
                             if k.lower() not in _TRACKING_PARAMS)
-                key = urlunsplit((parts.scheme.lower(), parts.netloc.lower(),
+                key = urlunsplit((parts.scheme.lower(), parts.netloc.rsplit("@", 1)[-1].lower(),
                                   parts.path, urlencode(qs), ""))
+                if parts.username is not None:
+                    key += "#" + parts.netloc.split("@")[0]
             except Exception:
                 key = s
+            key = hashlib.sha256(key.encode("utf-8")).hexdigest()
         if item:
             key += f"#item={item}"
-        # v2 不读取旧键：旧版批量缓存可能已被别的视频覆盖。
-        return "url:v2:" + key
+        # v3 隔离旧版可能错误的分 P 缓存，普通地址只持久化摘要。
+        return "url:v3:" + key
     p = Path(s)
     try:
         if p.is_file():
             st = p.stat()
             return f"file:v2:{p.resolve()}:{st.st_mtime_ns}:{st.st_size}"
         if p.is_dir():
-            m4s = sorted(p.rglob("*.m4s"))
+            m4s = sorted(p.rglob("*.m4s")) + sorted(p.rglob("videoInfo.json"))
             fingerprint = hashlib.sha256()
             for f in m4s:
                 try:
@@ -297,7 +370,7 @@ def media_key(input_value, item=None):
                     fingerprint.update(f"{f.relative_to(p)}\0{st.st_size}\0{st.st_mtime_ns}\n".encode("utf-8"))
                 except OSError:
                     pass
-            return f"cache:v2:{p.resolve()}:{len(m4s)}:{fingerprint.hexdigest()}"
+            return f"cache:v3:{p.resolve()}:{len(m4s)}:{fingerprint.hexdigest()}"
     except OSError:
         pass
     return f"raw:{s}"
@@ -338,3 +411,49 @@ def classify_download_error(text):
 def is_retryable(classified):
     """下载阶段是否值得自动重试一次（连接错误 / 无数据）。"""
     return bool(classified) and classified["type"] in _RETRYABLE_TYPES
+
+
+def export_clean_history(source, output):
+    """从只读连接导出新库，仅保留处理过的任务记录。旧媒体复用表不迁移。"""
+    source, output = Path(source).resolve(strict=True), Path(output).resolve()
+    if output.is_relative_to(source.parent):
+        raise ValueError("导出位置必须在原任务目录以外")
+    with contextlib.closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src:
+        src.row_factory = sqlite3.Row
+        rows = src.execute("SELECT * FROM jobs ORDER BY rowid")
+        # 独占创建，避免覆盖任何已有文件。所有记录在新库的同一事务写入。
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.touch(exist_ok=False)
+        try:
+            store = JobStore(output)
+            count = 0
+            with store._open() as dest, dest:
+                for raw in rows:
+                    row = JobStore._row_to_dict(raw)
+                    for field in ("params", "progress", "results", "logs"):
+                        row[field] = json.dumps(row.get(field), ensure_ascii=False)
+                    dest.execute(
+                        "INSERT INTO jobs (job_id,mode,params,status,progress,results,logs,error,"
+                        "media_key,created_at,finished_at) VALUES (:job_id,:mode,:params,:status,"
+                        ":progress,:results,:logs,:error,:media_key,:created_at,:finished_at)", row)
+                    count += 1
+            with store._open() as dest:
+                if dest.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise ValueError("导出校验失败")
+            return count
+        except Exception:
+            output.unlink(missing_ok=True)
+            raise
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="只读导出经链接脱敏的历史副本，保留原库")
+    parser.add_argument("--export-clean-history", required=True, metavar="SOURCE_DB")
+    parser.add_argument("--output", required=True, metavar="NEW_DB")
+    options = parser.parse_args()
+    try:
+        total = export_clean_history(options.export_clean_history, options.output)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        parser.error(str(exc))
+    print(f"已导出 {total} 条任务。原库保留，旧媒体复用表未迁移。")

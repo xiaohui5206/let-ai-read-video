@@ -14,6 +14,19 @@ function load(name, context) {
 
 let cases = 0;
 const html = fs.readFileSync(path.join(__dirname, '../webui/index.html'), 'utf8');
+const notice = html.match(/<aside class="usage-notice"[^>]*>([\s\S]*?)<\/aside>/)[1];
+assert.match(notice, /免责声明/);
+assert.match(notice, /有权使用的音视频/);
+const repo = 'https://github.com/xiaohui5206/let-ai-read-video';
+for (const href of [repo, repo + '/blob/main/LICENSE']) {
+  const link = notice.match(/<a\s[^>]+>/g).find(tag => tag.includes('href="' + href + '"'));
+  assert.ok(link, href);
+  assert.match(link, /target="_blank"/);
+  assert.match(link, /rel="noopener noreferrer"/);
+}
+assert.match(notice, /class="github-badge"[\s\S]*?<svg[\s\S]*?<\/a>/);
+assert.doesNotMatch(notice, /(?:src|xlink:href)="https?:/);
+cases++;
 const frameLimit = Number(html.match(/id="frame-count"[^>]+max="(\d+)"/)[1]);
 assert.equal(frameLimit, 3000);
 const planFrames = load('planFrames', {});
@@ -141,13 +154,44 @@ assert(restoredNodes.some(n=>n.tag==='a' && n.href.includes('original.txt')));
 assert(restoredNodes.some(n=>n.textContent==='导出PDF' && !n.disabled));
 cases++;
 
+const segs = Array.from({length:155},(_,i)=>({text:i===124?'Target':'other'}));
+const search = load('searchIndexes', {});
+assert.deepEqual(Array.from(search(segs,'target')), [124]);
+assert.equal(search(segs,'').length, 155);
+cases++;
+const fmt = load('fmtT', {});
+assert.equal(fmt(1.5),'00:01.500');
+assert.equal(fmt(59.9999),'01:00');
+cases++;
+const multi = {...payloadContext, currentSource:'url',currentTab:'multi',selectedIndexes:()=>[],
+  $: key=>({value:key==='multi-url'?'https://example.org/video':''}),
+  probeInfo:{sourceUrl:'https://example.org/video',playlist:null},fieldErr() {}};
+const buildMulti = load('buildPayload',multi), validateMulti = load('clientValidate',multi);
+assert.equal(buildMulti('transcript').mode,'single');
+assert.equal(validateMulti(buildMulti('transcript'),'transcript'),true);
+multi.probeInfo = null;
+assert.equal(validateMulti(buildMulti('transcript'),'transcript'),false);
+cases++;
+let warning;
+load('retryJob',{taskRows:{old:{params:{requires_url:true}}},toast:s=>{warning=s;}})('old');
+assert.match(warning,/完整链接/);
+cases++;
+const lanes = {laneByJob:{a:['frames'],b:['frames']},laneJobs:{frames:'b'},taskRows:{},
+  renderedJobs:{b:true},updateButtons(){},renderTaskList(){}};
+load('activeJobIds',lanes);
+assert.equal(lanes.activeJobIds().length,2);
+load('finishJob',lanes)('b',{status:'done'});
+assert.deepEqual(Array.from(lanes.activeJobIds()),['a']);
+assert.equal(lanes.laneJobs.frames,'a');
+cases++;
+
 (async () => {
   let polling = 0, feeds = 0;
   const historyContext = {
     fetch: () => Promise.resolve({json: () => Promise.resolve({ok:true,jobs:[{
       job_id:'cancel',status:'cancelling',params:{want_transcript:true,want_frames:true},progress:{}}]})}),
-    taskRows:{},laneByJob:{},laneJobs:{},jobOrder:[],jobCache:{},renderedJobs:{},
-    renderLane() {},renderTaskList() {},updateButtons() {},feedResults() { feeds++; },
+    $:()=>({}), historyOffset:0, taskRows:{},laneByJob:{},laneJobs:{},jobOrder:[],jobCache:{},renderedJobs:{},
+    renderLane() {},renderTaskList() {},renderResults() {},updateButtons() {},feedResults() { feeds++; },
     activeJobIds() { return Object.values(historyContext.laneJobs); },startPolling() { polling++; }
   };
   load('loadHistory', historyContext)();
@@ -156,6 +200,20 @@ cases++;
   assert.equal(historyContext.laneJobs.frames,'cancel');
   assert.equal(polling,1,'取消中刷新必须继续轮询');
   assert.equal(feeds,0,'取消中任务不能当成已完成结果');
+  cases++;
+  const urls = [];
+  historyContext.fetch = url=>{
+    urls.push(url);
+    return Promise.resolve({json:()=>({ok:true,active:[{job_id:'x',status:'running',params:{want_frames:true}}],
+      jobs:[{job_id:'done',status:'done'}]})});
+  };
+  for(let i=0;i<2;i++){
+    historyContext.loadHistory();
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  assert.equal(feeds,1);
+  assert.match(urls[1],/offset=2$/);
+  assert.deepEqual(Array.from(historyContext.laneByJob.x),['frames']);
   cases++;
   console.log(`${cases} frontend regression cases passed`);
 })().catch(error=>{console.error(error);process.exitCode=1;});

@@ -687,6 +687,12 @@ def update_manifest(
     if not isinstance(passes, list):
         raise RefineError("existing manifest.frames.passes must be an array")
 
+    # added_count 表示本次净增，count 表示当前索引中该轮的全部帧。
+    record["count"] = added_count
+    if frames_json_path.is_file():
+        index = load_json(frames_json_path, "frames index")
+        if isinstance(index, list):
+            record["count"] = sum(isinstance(e, dict) and e.get("pass_id") == pass_id for e in index)
     replacement_index: int | None = None
     for index, existing in enumerate(passes):
         if isinstance(existing, dict) and existing.get("pass_id") == pass_id:
@@ -703,7 +709,7 @@ def update_manifest(
     frames["json"] = frames_json
     frames["dir"] = str(Path(frames_json).parent)
     review = manifest.get("review")
-    if isinstance(review, dict):
+    if isinstance(review, dict) and added_count:
         review["status"] = "stale_after_refinement"
         review["last_refine_pass"] = pass_id
 
@@ -759,6 +765,8 @@ def run(
 ) -> dict[str, Any]:
     args = build_parser().parse_args(argv)
     pass_id = _nonempty_text(args.pass_id, "--pass-id")
+    if pass_id in ("base", "kw1"):
+        raise RefineError("reserved pass ID: use r1 or r2 instead of base or kw1")
     if not PASS_ID_RE.fullmatch(pass_id):
         raise RefineError(
             "--pass-id must be 1-64 ASCII letters, digits, dots, underscores, "

@@ -36,6 +36,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -97,6 +98,8 @@ def build_watch_command(url, want_transcript=True, want_frames=True, item=None,
       {"type": "default"} / None     → 不加参数
     """
     cmd = [sys.executable, str(SCRIPTS_DIR / "watch.py"), str(url)]
+    if want_frames or (frame_rule or {}).get("type") == "interval":
+        cmd.append("--keep-partial")
     if not want_frames:
         cmd.append("--no-frames")
     if not want_transcript:
@@ -153,6 +156,9 @@ def extract_results(result, url):
                 "has_video": ep.get("has_video"),
                 "has_audio": ep.get("has_audio"),
             }
+            for field in ("transcript_error", "frames_error"):
+                if ep.get(field):
+                    entry[field] = common.redact_text_urls(ep[field])
             if ep.get("error"):
                 entry["error"] = common.redact_text_urls(ep["error"])
             results.append(entry)
@@ -170,6 +176,9 @@ def extract_results(result, url):
         "has_video": result.get("has_video"),
         "has_audio": result.get("has_audio"),
     }
+    for field in ("transcript_error", "frames_error"):
+        if result.get(field):
+            entry[field] = common.redact_text_urls(result[field])
     if result.get("error"):
         entry["error"] = common.redact_text_urls(result["error"])
     results.append(entry)
@@ -348,6 +357,9 @@ def _finalize_job_progress(job, status):
                 if failures:
                     ch.update(state="error", stage="部分失败" if failures < len(arts) else "失败",
                               percent=100.0 * (len(arts)-failures) / len(arts))
+                elif all(a == "empty" or a == "skipped" for a in arts) and "empty" in arts:
+                    ch.update(state="skipped", stage="未识别到语音" if key == "transcript" else "未提取到画面",
+                              percent=0.0)
                 elif all(a == "skipped" for a in arts):
                     ch.update(state="skipped", stage="已跳过", percent=0.0)
                 else:
@@ -380,6 +392,7 @@ class Job:
         self.id = uuid.uuid4().hex[:12]
         self.mode = mode
         self.urls = list(urls)
+        self.requires_url = False
         self.want_transcript = want_transcript
         self.want_frames = want_frames
         self.item = item
@@ -427,17 +440,18 @@ class Job:
                                      or bool(self.auto_pdf))
 
     def params_dict(self):
-        """完整任务参数（持久化 / 重试用）。"""
-        return {"mode": self.mode, "urls": self.urls,
+        """对外任务参数，缺少签名等信息时标记需重新粘贴。"""
+        return webui_jobs.safe_params({"mode": self.mode, "urls": self.urls,
+                "requires_url": self.requires_url,
                 "want_transcript": self.want_transcript,
                 "want_frames": self.want_frames, "item": self.item,
                 "frame_rule": self.frame_rule, "keyword": " ".join(self.keywords),
                 "dedup": self.dedup, "frame_width": self.frame_width,
-                "model": self.model, "auto_pdf": self.auto_pdf}
+                "model": self.model, "auto_pdf": self.auto_pdf})
 
     def log(self, msg):
         with self._lock:
-            self._logs.append(str(msg))
+            self._logs.append(common.redact_text_urls(str(msg)))
 
     def add_results(self, entries):
         with self._lock:
@@ -448,6 +462,10 @@ class Job:
             self.status = status
             self.error = error
             self.finished_at = webui_jobs.now_iso()
+            # 完成后释放用于下载的原始地址，只保留可公开的重试参数。
+            public = self.params_dict()
+            self.urls = public["urls"]
+            self.requires_url = public.get("requires_url", False)
 
     def snapshot(self):
         with self._lock:
@@ -464,9 +482,9 @@ class Job:
                 "job_id": self.id,
                 "status": self.status,
                 "log": list(self._logs),
-                "results": refreshed_results(self.results),
-                "progress": progress,
-                "error": self.error,
+                "results": webui_jobs.scrub(refreshed_results(self.results)),
+                "progress": webui_jobs.scrub(progress),
+                "error": webui_jobs.scrub(self.error),
                 "params": self.params_dict(),
                 "media_key": self.media_key,
                 "created_at": self.created_at,
@@ -498,7 +516,7 @@ def persist_job(job, force=False):
             "progress": json.dumps(snap["progress"], ensure_ascii=False),
             "results": json.dumps(snap["results"], ensure_ascii=False),
             "logs": json.dumps(snap["log"][-DB_LOG_TAIL:], ensure_ascii=False),
-            "error": job.error, "media_key": job.media_key,
+            "error": snap["error"], "media_key": job.media_key,
             "created_at": job.created_at, "finished_at": job.finished_at,
         })
     except Exception:     # 持久化失败不影响任务执行
@@ -660,7 +678,7 @@ def run_interval_frames(job, entry):
         job.log(f"[webui] {run_dir.name}: manifest 读取失败，间隔抽帧跳过: {exc}")
         entry["frames_error"] = "manifest 读取失败"
         return
-    duration = manifest.get("duration")
+    duration = manifest.get("video_duration") or manifest.get("duration")
     video_path = manifest.get("video_path")
     if not duration or not video_path or not Path(video_path).is_file():
         job.log(f"[webui] {run_dir.name}: 时长/视频缺失，间隔抽帧跳过")
@@ -728,7 +746,7 @@ def find_keyword_times(segments, keywords):
     return [(h["t"], h["keywords"][0]) for h in report["hits"] if h["sampled"]]
 
 
-def build_keyword_report(segments, keywords):
+def build_keyword_report(segments, keywords, duration=None):
     """保留全部匹配句子与跳过原因；同句多词合并，句子中点不是逐词时间。"""
     kws = list(dict.fromkeys(k.lower() for k in keywords if k))
     hits = []
@@ -756,6 +774,9 @@ def build_keyword_report(segments, keywords):
     for hit in hits:
         if hit["t"] is None:
             continue
+        if duration and round(hit["t"], 3) >= float(duration) - 1e-9:
+            hit["reason"] = "out_of_range"
+            continue
         if candidates and hit["t"] - candidates[-1]["t"] < 1.0 - 1e-9:
             hit["reason"] = "too_close"
         else:
@@ -775,7 +796,7 @@ def build_keyword_report(segments, keywords):
 def _save_keyword_report(r, run_dir, report, reason=None, frames_json=None, previous_files=()):
     """以实际帧索引核对结果，失败和零命中也写报告。"""
     if reason == "extraction_failed":
-        r["frames_error"] = "关键词补帧失败（详见日志与命中报告）"
+        r["keyword_warning"] = "关键词补帧失败，基础帧仍可使用。详见命中报告。"
     entries = []
     if frames_json:
         try:
@@ -791,7 +812,9 @@ def _save_keyword_report(r, run_dir, report, reason=None, frames_json=None, prev
         hit["reason"] = reason or "frame_unavailable"
         if reason:
             continue
-        for entry in entries:
+        for entry in sorted(entries, key=lambda e: abs(e.get("actual_t", e.get("t", math.inf)) - hit["t"])
+                            if isinstance(e, dict) and isinstance(e.get("actual_t", e.get("t")), (int, float))
+                            else math.inf):
             if not isinstance(entry, dict) or not entry.get("file"):
                 continue
             requested = entry.get("requested_t", entry.get("t"))
@@ -831,9 +854,15 @@ def _sync_manifest_keyword(run_dir, frames_result, keywords):
     frames.setdefault("base_count", 0)
     added = int(frames_result.get("added", 0))
     passes = frames.setdefault("passes", [])
+    previous = next((p for p in passes if isinstance(p, dict) and p.get("pass_id") == KEYWORD_PASS_ID), {})
+    total = previous.get("count", 0) + added
+    index_path = run_dir / "frames" / "frames.json"
+    if index_path.is_file():
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        total = sum(e.get("pass_id") == KEYWORD_PASS_ID for e in index)
     passes[:] = [p for p in passes
                  if not (isinstance(p, dict) and p.get("pass_id") == KEYWORD_PASS_ID)]
-    passes.append({"pass_id": KEYWORD_PASS_ID, "count": added,
+    passes.append({"pass_id": KEYWORD_PASS_ID, "count": total, "added_count": added,
                    "keyword": "、".join(keywords),
                    "reason": "webui 关键字定位补帧"})
     _write_json_atomic(mp, manifest)
@@ -854,6 +883,9 @@ def keyword_lock_frames(job):
         run_dir = Path(r["run_dir"])
         manifest_path = run_dir / "manifest.json"
         transcript_path = run_dir / "transcript.json"
+        if r.get("transcript_error"):
+            r["keyword_warning"] = "转写失败，已跳过关键字补帧。"
+            continue
         if not manifest_path.is_file() or not transcript_path.is_file():
             job.log(f"[webui] {run_dir.name}: 缺 manifest.json/transcript.json，跳过关键字锁帧")
             continue
@@ -867,7 +899,13 @@ def keyword_lock_frames(job):
         if not isinstance(segments, list):
             job.log(f"[webui] {run_dir.name}: transcript.json 顶层不是数组，跳过")
             continue
-        report = build_keyword_report(segments, job.keywords)
+        duration = manifest.get("video_duration") or manifest.get("duration")
+        report = build_keyword_report(segments, job.keywords, duration)
+        invalid = sum(h["reason"] == "out_of_range" for h in report["hits"])
+        if invalid:
+            r["keyword_warning"] = f"{invalid} 处命中超出画面时长，已跳过。"
+        if r.get("has_video") is False:
+            video_path = None
         hits = [(h["t"], h["keywords"][0]) for h in report["hits"] if h["sampled"]]
         r["keyword"] = {"matched": len(hits), "added": 0}
         if not video_path or not Path(video_path).is_file():
@@ -875,7 +913,7 @@ def keyword_lock_frames(job):
             _save_keyword_report(r, run_dir, report, reason="no_video")
             continue
         if not hits:
-            job.log(f"[webui] {run_dir.name}: 关键字 {job.keywords} 0 命中")
+            job.log(f"[webui] {run_dir.name}: 关键字命中 {report['total_matched']} 处，可取样 0 处")
             _save_keyword_report(r, run_dir, report)
             continue
         times_path = run_dir / "keyword_times.json"
@@ -900,7 +938,7 @@ def keyword_lock_frames(job):
         cmd = [sys.executable, str(SCRIPTS_DIR / "frames.py"),
                "--video", str(video_path), "--out-dir", str(run_dir),
                "--times-json", str(times_path), "--append",
-               "--pass-id", KEYWORD_PASS_ID, "--width", str(width)]
+               "--pass-id", KEYWORD_PASS_ID, "--fps", "4", "--width", str(width)]
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
         job.log(f"[webui] 关键字总命中 {report['total_matched']} 句，取样 {len(hits)} 处，定向补帧 → {run_dir.name}")
@@ -1245,6 +1283,10 @@ def auto_export_pdf(job):
             job.log(f"[webui] 自动导出 PDF 失败（不影响任务）: {exc}")
             continue
         if result.get("ok"):
+            if result.get("pdf"):
+                r["pdf_path"] = result["pdf"]
+            if result.get("unreadable"):
+                r["pdf_notice"] = f"导出时有 {result['unreadable']} 张图片缺失或无法读取。"
             job.log(f"[webui] 已自动导出 关键帧.pdf → {result.get('pdf')}")
         else:
             job.log(f"[webui] 自动导出 PDF 失败（不影响任务）: {result.get('error')}")
@@ -1266,8 +1308,8 @@ def run_postprocess(job):
         except Exception as exc:
             job.log(f"[webui] 关键字锁帧失败: {exc}")
             for r in job.results:
-                if r.get("ok"):
-                    r.setdefault("frames_error", f"关键字锁帧失败: {exc}")
+                if r.get("ok") and not r.get("keyword_report"):
+                    r.setdefault("keyword_warning", f"关键字补帧失败，已有帧仍可用。{exc}")
     if SCHED.is_cancelled(job.id):
         return
     if job.want_frames and job.dedup.get("enabled"):
@@ -1323,8 +1365,11 @@ def annotate_artifact_status(job):
             arts["transcript"] = {"status": "skipped", "reason": "未选择该产物"}
         else:
             tt = r.get("transcript_txt")
-            if tt and Path(tt).is_file():
-                arts["transcript"] = {"status": "succeeded"}
+            if r.get("transcript_error"):
+                arts["transcript"] = {"status": "failed", "reason": r["transcript_error"]}
+            elif tt and Path(tt).is_file():
+                arts["transcript"] = ({"status": "succeeded"} if Path(tt).stat().st_size else
+                                      {"status": "empty", "reason": "未识别到语音或有效字幕"})
             elif r.get("has_audio") is False:
                 arts["transcript"] = {"status": "skipped", "reason": "无音轨"}
             elif r.get("transcript_source") == "none":
@@ -1365,9 +1410,11 @@ def summarize_artifact_status(job):
               (("transcript", job.want_transcript), ("frames", job.want_frames)) if selected]
     failures = states.count("failed")
     if states and not failures:
+        if any(r.get("keyword_warning") for r in job.results):
+            return "partial", "基础产物已处理，部分关键字未补帧。请查看命中明细。"
         return "done", None
     message = f"已选产物失败 {failures}/{len(states)}（详见结果与日志）"
-    if any(state in ("succeeded", "empty") for state in states):
+    if "succeeded" in states:
         return "partial", message
     return "error", message if states else "没有生成处理结果（详见日志）"
 
@@ -1598,6 +1645,11 @@ def _record_media_cache(cache_key, entries, reused_from):
             try:
                 manifest = json.loads(mp.read_text(encoding="utf-8"))
                 manifest["reused_from"] = reused_from
+                prior = Path(reused_from) / "manifest.json"
+                if prior.is_file():
+                    original = json.loads(prior.read_text(encoding="utf-8"))
+                    if original.get("title"):
+                        e["title"] = manifest["title"] = original["title"]
                 _write_json_atomic(mp, manifest)
             except (OSError, json.JSONDecodeError):
                 pass
@@ -1646,13 +1698,27 @@ def _cuda_capability():
     return {"libs_installed": libs, "cuda_devices": devices}
 
 
-def _model_cache():
+def _model_cache(incomplete=None):
     """常用 whisper 模型缓存情况（HF 标准缓存目录，尽力而为；失败 None=未知）。"""
     try:
         cache = Path(os.environ.get(
             "HF_HOME", str(Path.home() / ".cache" / "huggingface"))) / "hub"
-        return [size for size in ("tiny", "small", "medium")
-                if any(cache.glob(f"models--Systran--faster-whisper-{size}"))]
+        cache = Path(os.environ.get("HF_HUB_CACHE", os.environ.get("HUGGINGFACE_HUB_CACHE", cache)))
+        ready = []
+        for size in ("tiny", "small", "medium"):
+            model = cache / f"models--Systran--faster-whisper-{size}"
+            ref = model / "refs" / "main"
+            if not ref.is_file():
+                if model.is_dir() and incomplete is not None:
+                    incomplete.append(size)
+                continue
+            root = model / "snapshots" / ref.read_text(encoding="utf-8").strip()
+            required = ("model.bin", "config.json", "tokenizer.json", "vocabulary.txt")
+            if all((root / name).is_file() and (root / name).stat().st_size for name in required):
+                ready.append(size)
+            elif incomplete is not None:
+                incomplete.append(size)
+        return ready
     except Exception:
         return None
 
@@ -1670,6 +1736,7 @@ def build_health():
     missing += [f"pip:{mod}" for mod, ok in packages.items() if not ok]
     gpu = detect_gpu()
     cuda = _cuda_capability()
+    incomplete = []
     capabilities = {
         "frames_ready": bool(tools["ffmpeg"] and tools["ffprobe"]),   # 纯抽帧不依赖转写包
         "transcribe_ready": bool(packages["faster_whisper"]),
@@ -1677,8 +1744,9 @@ def build_health():
         "gpu_devices": gpu["devices"],
         "cuda_libs_installed": cuda["libs_installed"],
         "cuda_devices": cuda["cuda_devices"],     # None = 未知
-        "models_cached": _model_cache(),          # None = 未知
+        "models_cached": _model_cache(incomplete),          # None = 未知
     }
+    capabilities["models_incomplete"] = incomplete
     return {"ok": True, "tools": tools, "packages": packages,
             "missing": missing, "gpu": gpu, "capabilities": capabilities}
 
@@ -1777,6 +1845,15 @@ def validate_job_request(payload):
         if not ok_it:
             return None, it_err
 
+    for source in urls:
+        raw = source["url"] if isinstance(source, dict) else source
+        chosen = source.get("item") if isinstance(source, dict) else item
+        try:
+            part = common.bili_part(raw)
+        except ValueError:
+            return None, "链接或分 P 参数无效"
+        if part and chosen and part != chosen:
+            return None, "链接中的分 P 与手填选集不一致，请移除链接中的 p 参数后重新选集"
     # 长度/类型限制仍覆盖整个请求；不因产物开关放宽输入边界。
     raw_keyword = payload.get("keyword")
     if raw_keyword is not None and not isinstance(raw_keyword, str):
@@ -1898,17 +1975,22 @@ def resolve_runs_path(raw):
 
 
 def run_export_pdf(run_dir, per_page=6):
+    """同一任务的自动、手动导出和恢复帧按顺序执行。"""
+    with media_lock("output:" + os.path.normcase(str(Path(run_dir).resolve()))):
+        return _export_locked(run_dir, per_page)
+
+
+def _export_locked(run_dir, per_page):
     """同步调 make_frames_pdf.py 导出关键帧 PDF（百帧 <1s，不必走 Job）。
 
     per_page ∈ {1,2,6} 透传 --per-page（U12 版式）。
     返回该脚本的 RESULT_JSON dict：{ok, pdf, pages, frames_included, ...}
     或 {ok: False, error}；子进程 list 形式、禁 shell、超时 120s。
-    v2.1.0：导出成功后把通用名 关键帧.pdf 重命名为 <标题>_关键帧.pdf
-    （标题取 manifest.json，与中文副本命名同口径；取不到标题或改名失败
-    保留原名，不致命）。
+    直接使用带标题的目标名，生成后原子替换。
     """
     cmd = [sys.executable, str(SCRIPTS_DIR / "make_frames_pdf.py"),
-           "--run-dir", str(run_dir), "--per-page", str(per_page)]
+           "--run-dir", str(run_dir), "--per-page", str(per_page),
+           "--out", str(Path(run_dir) / _friendly_names(run_dir)["pdf"])]
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"   # 保证子进程输出 UTF-8
     try:
@@ -1945,7 +2027,7 @@ def _rename_pdf_with_title(run_dir, result):
 
 def dedup_restore(run_dir, file_name):
     # 同一索引的并发恢复串行，防止互相覆盖原子写临时文件。
-    with media_lock("restore:" + str(Path(run_dir).resolve())):
+    with media_lock("output:" + os.path.normcase(str(Path(run_dir).resolve()))):
         return _dedup_restore_locked(run_dir, file_name)
 
 
@@ -1970,10 +2052,29 @@ def _dedup_restore_locked(run_dir, file_name):
                    if isinstance(e, dict) and e.get("file") == file_name), None)
     if target is None:
         return {"ok": False, "error": f"帧不在索引中: {file_name}"}
-    if target.get("dropped"):
-        target.pop("dropped", None)
-        target.pop("dedup_similarity", None)
-        _write_json_atomic(frames_json, entries)
+    src = frames_json.parent / file_name
+    if not src.is_file() or src.resolve().parent != frames_json.parent.resolve():
+        return {"ok": False, "error": "原图已移动或不存在，无法恢复"}
+    copy_dir = _friendly_frames_dir(run_dir)
+    dest = copy_dir / src.name if copy_dir is not None else None
+    copied = False
+    try:
+        if dest and not dest.exists():
+            tmp = dest.with_name("." + uuid.uuid4().hex + ".tmp")
+            try:
+                shutil.copy2(src, tmp)
+                os.replace(tmp, dest)
+                copied = True
+            finally:
+                tmp.unlink(missing_ok=True)
+        if target.get("dropped"):
+            target.pop("dropped", None)
+            target.pop("dedup_similarity", None)
+            _write_json_atomic(frames_json, entries)
+    except OSError as exc:
+        if copied:
+            dest.unlink(missing_ok=True)
+        return {"ok": False, "error": f"恢复未完成，请检查文件权限或磁盘空间。{exc}"}
     dropped_now = [e for e in entries if isinstance(e, dict) and e.get("dropped")]
     # 同步 dedup_report.json（移除该帧、重算 kept）
     report_path = Path(run_dir) / "dedup_report.json"
@@ -1985,14 +2086,6 @@ def _dedup_restore_locked(run_dir, file_name):
             report["kept"] = len(entries) - len(dropped_now)
             _write_json_atomic(report_path, report)
         except (OSError, json.JSONDecodeError):
-            pass
-    # 关键帧副本目录补拷（按钮/预览/PDF/副本口径一致；新名优先，旧名回退）
-    copy_dir = _friendly_frames_dir(run_dir)
-    src = frames_json.parent / file_name
-    if copy_dir is not None and src.is_file():
-        try:
-            shutil.copy2(src, copy_dir / src.name)
-        except OSError:
             pass
     return {"ok": True, "total_count": len(entries),
             "kept_count": len(entries) - len(dropped_now),
@@ -2039,6 +2132,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -2106,17 +2200,20 @@ class WebUIHandler(BaseHTTPRequestHandler):
         except (ValueError, TypeError):
             self._send_json({"ok": False, "error": "limit/offset 必须是整数"}, 400)
             return
-        rows = STORE.list(limit, offset) if STORE is not None else []
-        items = []
-        for row in rows:
-            with JOBS_LOCK:
-                j = JOBS.get(row["job_id"])
-            items.append(j.snapshot() if j is not None else db_row_snapshot(row))
-        seen = {row["job_id"] for row in rows}
-        with JOBS_LOCK:   # 内存中刚创建还没落库的（竞态极小）
-            fresh = [j.snapshot() for jid, j in JOBS.items() if jid not in seen]
-        self._send_json({"ok": True, "jobs": fresh + items,
-                         "limit": limit, "offset": offset})
+        # 入队时已写库，分页仅覆盖当前页的快照。另返活动任务用于多标签页刷新。
+        with JOBS_LOCK:
+            live = dict(JOBS)
+        if STORE is not None:
+            rows = STORE.list(limit + 1, offset)
+            items = [live[row["job_id"]].snapshot() if row["job_id"] in live
+                     else db_row_snapshot(row) for row in rows[:limit]]
+        else:
+            rows = list(reversed(live.values()))[offset:offset + limit + 1]
+            items = [job.snapshot() for job in rows[:limit]]
+        active = [job.snapshot() for job in live.values()
+                  if job.status in ("queued", "running", "cancelling")]
+        self._send_json({"ok": True, "jobs": items, "active": active,
+                         "has_more": len(rows) > limit, "limit": limit, "offset": offset})
 
     _STATIC_TYPES = {".css": "text/css; charset=utf-8",
                      ".js": "text/javascript; charset=utf-8",
@@ -2141,13 +2238,13 @@ class WebUIHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": "缺少 path 参数"}, 400)
             return
         p = resolve_runs_path(raw)
-        if p is None:
+        if p is None or p.name.lower().startswith((".webui_jobs", ".webui_instance")):
             self._send_json({"ok": False, "error": "路径越界：仅允许访问 runs/ 目录内文件"}, 403)
             return
         if p.is_dir():
             # 目录 → 返回文件清单（供「浏览帧图」网格加载）
             files = [{"name": f.name, "size": f.stat().st_size}
-                     for f in sorted(p.iterdir()) if f.is_file()]
+                     for f in sorted(p.iterdir()) if f.is_file() and not f.name.startswith(".")]
             self._send_json({"ok": True, "dir": str(p), "files": files})
             return
         if not p.is_file():
@@ -2385,9 +2482,16 @@ def main(argv=None):
     # T01：任务持久化落库；服务重启后把库里无法续跑的 running/queued 标为 interrupted
     global STORE
     try:
+        lock = webui_jobs.acquire_runs_lock(RUNS_ROOT)
+    except sqlite3.OperationalError as exc:
+        server.server_close()
+        print(f"[webui] 无法独占任务目录，请确认没有其他服务使用该目录且可写入。{exc}", file=sys.stderr)
+        return 4
+    try:
         STORE = webui_jobs.JobStore(RUNS_ROOT / webui_jobs.DB_NAME)
         interrupted = STORE.mark_interrupted()
     except Exception:
+        lock.close()
         server.server_close()
         raise
     if interrupted:
@@ -2405,6 +2509,7 @@ def main(argv=None):
         print("\n[webui] 已停止")
     finally:
         server.server_close()
+        lock.close()
     return 0
 
 

@@ -105,7 +105,7 @@ class FramesPdfTests(unittest.TestCase):
         self.assertIn(b"startxref", data)
         # 3 帧原样嵌入（dropped 帧未计入）
         self.assertEqual(data.count(b"/DCTDecode"), 3)
-        # caption：actual_t 截断取整，MM:SS / H:MM:SS；乱序写入已按时间排序
+        # caption：actual_t 保留毫秒，MM:SS / H:MM:SS；乱序写入已按时间排序
         self.assertIn(b"#1  t=00:00", data)
         self.assertIn(b"#2  t=01:01", data)
         self.assertIn(b"#3  t=1:00:01", data)
@@ -154,9 +154,9 @@ class FramesPdfTests(unittest.TestCase):
 
     def test_caption_time_format(self):
         self.assertEqual(mkpdf.fmt_caption_t(0.0), "00:00")
-        self.assertEqual(mkpdf.fmt_caption_t(61.5), "01:01")    # 截断取整
+        self.assertEqual(mkpdf.fmt_caption_t(61.5), "01:01.500")
         self.assertEqual(mkpdf.fmt_caption_t(3601.0), "1:00:01")
-        self.assertEqual(mkpdf.fmt_caption_t(754.9), "12:34")
+        self.assertEqual(mkpdf.fmt_caption_t(754.9), "12:34.900")
 
 
 class FramesPdfCliTests(unittest.TestCase):

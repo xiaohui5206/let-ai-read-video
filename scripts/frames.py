@@ -150,9 +150,9 @@ class CliParser(argparse.ArgumentParser):
 # 核心逻辑
 # ---------------------------------------------------------------------------
 def probe_duration(ffprobe, video):
-    """用 ffprobe 拿总时长（format 优先，video stream 兜底）。"""
+    """优先用非封面视频流时长，缺失时退回容器时长。"""
     cmd = [
-        ffprobe, "-v", "error", "-select_streams", "v:0",
+        ffprobe, "-v", "error", "-select_streams", "V:0",
         "-show_entries", "format=duration:stream=duration",
         "-of", "json", video,
     ]
@@ -172,12 +172,10 @@ def probe_duration(ffprobe, video):
         data = json.loads(r.stdout or "{}")
     except json.JSONDecodeError:
         data = {}
-    dur = _f((data.get("format") or {}).get("duration"))
-    if dur is None:
-        for st in data.get("streams") or []:
-            dur = _f(st.get("duration"))
-            if dur is not None:
-                break
+    streams = data.get("streams") or []
+    if not streams:
+        fail("未找到有效视频流")
+    dur = _f(streams[0].get("duration")) or _f((data.get("format") or {}).get("duration"))
     if dur is None:
         fail("无法获取视频时长（文件可能损坏或不含有效视频流）")
     return dur
@@ -219,7 +217,7 @@ def dedupe_gap(pts, gap):
 def uniform_points(start, end, n):
     """均匀段中心取点。大批量密集抽取时留足半秒尾量，2fps 素材也能命中末帧。"""
     step = (end - start) / n
-    if n > 100 and step < 2 * MIN_GAP:
+    if step < 2 * MIN_GAP:
         offset = max(0, step - MIN_GAP)
         return [start + offset + i * step for i in range(n)]
     return [start + (i + 0.5) * step for i in range(n)]
@@ -268,7 +266,7 @@ def select_max_spacing(candidates, occupied, n, gap=MIN_GAP):
     return selected
 
 
-def plan_points(mode, scene_pts, start, end, n):
+def plan_points(mode, scene_pts, start, end, n, gap=MIN_GAP):
     """按模式产出 [(t, source), ...]，source ∈ {"scene","uniform"}，按时间升序。"""
     if mode == "uniform":
         return [(t, "uniform") for t in uniform_points(start, end, n)]
@@ -280,11 +278,11 @@ def plan_points(mode, scene_pts, start, end, n):
         pts = even_subsample(scene_pts, n) if len(scene_pts) > n else scene_pts
         return [(t, "scene") for t in pts]
 
-    if n > 100:
-        # 大任务按时间格分配，每隔一格允许向最近的场景点移动。
+    if n > 100 or (end - start) / n < 2 * gap or gap > MIN_GAP:
+        # 密集任务先按足额时间格分配，每隔一格允许向最近的场景点移动。
         # 限制偏移幅度，避免密集场景挤占片尾或规划耗时随帧数立方增长。
         centers = uniform_points(start, end, n)
-        radius = max(0.0, ((end - start) / n - MIN_GAP) / 2)
+        radius = max(0.0, ((end - start) / n - gap) / 2)
         scenes = sorted(scene_pts)
         points = []
         for i, t in enumerate(centers):
@@ -317,6 +315,8 @@ def plan_points(mode, scene_pts, start, end, n):
         kept.extend((t, "uniform") for t in filled)
 
     kept.sort(key=lambda x: x[0])
+    if len(kept) < n:
+        return [(t, "uniform") for t in uniform_points(start, end, n)]
     return kept
 
 
@@ -555,6 +555,8 @@ def extract_one(ffmpeg, video, t, width, out_path):
                 r.stderr or "",
             )
             relative_pts = float(match.group(1)) if match else 0.0
+            if ts != t:
+                log(f"取帧回退：请求 {t:.3f}s，实际 {ts + relative_pts:.3f}s")
             return True, "", float(ts) + relative_pts
         err_lines = (r.stderr or "").strip().splitlines()
         last_err = err_lines[-1] if err_lines else f"exit={r.returncode}"
@@ -635,6 +637,9 @@ def build_parser():
 
 
 def main():
+    pending_files = []
+    unpublished = []
+    committed = False
     # Windows 下 stdout/stderr 统一 UTF-8（errors=replace），契约要求
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -749,7 +754,7 @@ def main():
                 log(f"场景检测中（阈值 {SCENE_TH}）…")
                 scene_pts = detect_scene_times(ffmpeg, video, start, end)
                 log(f"场景检测命中 {len(scene_pts)} 个切换点")
-            planned_points = plan_points(args.mode, scene_pts, start, end, n)
+            planned_points = plan_points(args.mode, scene_pts, start, end, n, 1.0 / fps_cap)
             points = [
                 {"t": t, "source": source, "reason": None, "width": None}
                 for t, source in planned_points
@@ -790,14 +795,13 @@ def main():
             })
             return
 
-        # 非追加模式延迟到所有输入验证完成后再清理旧产物，避免参数错误破坏成功结果。
-        if not args.append:
-            for old in frames_dir.glob("????_t*.jpg"):
-                old.unlink()
-            for pending in frames_dir.glob(".pending_*.jpg"):
-                pending.unlink()
-            if frames_json.exists():
-                frames_json.unlink()
+        # 索引是提交点。旧文件在新索引原子替换成功前一直可读。
+        # 只回收上一次索引中本程序生成的 JPEG，不清理其他文件。
+        previous = []
+        if not args.append and frames_json.is_file():
+            for old in load_existing_entries(frames_json):
+                if re.fullmatch(r"\d{4,}_t\d+\.\d\.jpg", old["file"]):
+                    previous.append(frames_dir / old["file"])
 
         # ---- 并行抽帧（进程派生型 I/O，4 线程足够）----
         planned = []
@@ -805,6 +809,7 @@ def main():
             pending_path = frames_dir / f".pending_{os.getpid()}_{i:04d}.jpg"
             if pending_path.exists():
                 pending_path.unlink()
+            pending_files.append(pending_path)
             effective_width = point["width"] if point["width"] is not None else args.width
             planned.append({
                 "requested_t": point["t"],
@@ -870,6 +875,7 @@ def main():
                 next_index += 1
                 final_path = frames_dir / make_name(next_index, t_disp)
             os.replace(result["path"], final_path)
+            unpublished.append(final_path)
             new_entries.append(make_entry(
                 final_path.name,
                 result["requested_t"],
@@ -887,6 +893,12 @@ def main():
             ACTUAL_COLLISION_GAP,
         )
         write_json_atomic(frames_json, entries)
+        committed = True
+        for old in previous:
+            try:
+                old.unlink(missing_ok=True)
+            except OSError as exc:
+                log(f"旧帧仍在使用，保留 {old.name}: {exc}")
         log(f"完成：新增 {len(new_entries)} 帧，索引共 {len(entries)} 帧 → {frames_dir}")
 
         emit_result({
@@ -905,6 +917,12 @@ def main():
         raise
     except Exception as e:
         fail(f"未预期错误: {type(e).__name__}: {e}")
+    finally:
+        for file in pending_files + ([] if committed else unpublished):
+            try:
+                file.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

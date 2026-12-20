@@ -137,8 +137,10 @@ class MediaKeyTests(unittest.TestCase):
     def test_url_strips_tracking_keeps_content_params(self):
         k = webui_jobs.media_key(
             "https://Example.com/v?id=42&utm_source=share&p=2&bbid=x")
-        self.assertIn("id=42", k)
-        self.assertIn("p=2", k)                      # 内容参数保留
+        self.assertNotIn("id=42", k)
+        self.assertNotIn("p=2", k)
+        self.assertNotEqual(k, webui_jobs.media_key("https://example.com/v?id=43&p=2"))
+        self.assertNotEqual(k, webui_jobs.media_key("https://example.com/v?id=42&p=3"))
         self.assertNotIn("utm_source", k)
         self.assertNotIn("bbid", k)
         # 同内容不同跟踪参数 → 同键

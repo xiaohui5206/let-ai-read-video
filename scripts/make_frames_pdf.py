@@ -24,6 +24,7 @@ import argparse
 import io
 import json
 import os
+import tempfile
 import re
 import sys
 from datetime import datetime
@@ -113,11 +114,12 @@ def jpeg_size(data):
 
 
 def fmt_caption_t(seconds):
-    """caption 时间：秒截断取整，MM:SS；≥1 小时 H:MM:SS（全 ASCII）。"""
-    total = max(0, int(float(seconds)))
+    """密集帧保留毫秒，整秒保持原有显示。"""
+    total, ms = divmod(max(0, round(float(seconds) * 1000)), 1000)
     h, rem = divmod(total, 3600)
     m, s = divmod(rem, 60)
-    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+    label = f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+    return label + (f".{ms:03d}" if ms else "")
 
 
 # ---------------------------------------------------------------------------
@@ -361,9 +363,10 @@ def build_from_run_dir(run_dir, out_path, per_page=6, title=None):
             pass
         title = _ascii_title(raw_title, datetime.now().strftime("%Y-%m-%d"))
     out_path = Path(out_path)
-    tmp = out_path.with_name(out_path.name + ".tmp")   # 原子写：先 .tmp 再 replace
+    fd, temp_name = tempfile.mkstemp(dir=out_path.parent, prefix=".pdf-", suffix=".tmp")
+    tmp = Path(temp_name)
     try:
-        with tmp.open("wb") as stream:
+        with os.fdopen(fd, "wb") as stream:
             build_pdf(frames, per_page=per_page, title=title, output=stream)
         os.replace(tmp, out_path)
     finally:
@@ -373,7 +376,7 @@ def build_from_run_dir(run_dir, out_path, per_page=6, title=None):
     log(f"已生成: {out_path}（{n_pages} 页，{len(frames)} 帧，跳过 {skipped}）")
     return {"ok": True, "pdf": str(out_path.resolve()), "pages": n_pages,
             "frames_included": len(frames), "frames_skipped": skipped,
-            "per_page": per_page}
+            "unreadable": read_skipped, "per_page": per_page}
 
 
 def main():

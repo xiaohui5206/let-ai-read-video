@@ -371,6 +371,12 @@ def recheck_media(video_path) -> dict:
     astream = next((s for s in streams if s.get("codec_type") == "audio"), None)
     out = {"has_video": vstream is not None, "has_audio": astream is not None}
     try:
+        vd = float((vstream or {}).get("duration"))
+        if 0 < vd < float("inf"):
+            out["video_duration"] = vd
+    except (TypeError, ValueError):
+        pass
+    try:
         dur = float((data.get("format") or {}).get("duration"))
         if dur == dur and dur >= 0:
             out["duration"] = round(dur, 3)
@@ -456,6 +462,8 @@ def parse_args() -> argparse.Namespace:
                     help="单个子步骤超时秒数；0 表示不限制（默认 7200）")
     ap.add_argument("--out-dir", default=None,
                     help="run 输出目录（默认 <skill>/runs/<slug>_<yyyymmdd_hhmmss>/）")
+    ap.add_argument("--keep-partial", action="store_true",
+                    help="保留各产物的独立结果及错误，供 Web 同时生成使用")
     return ap.parse_args()
 
 
@@ -500,91 +508,6 @@ def process_one(args: argparse.Namespace, ctx: dict) -> dict:
     # ---- 3/4 transcribe：字幕优先，除非 --force-whisper ------------------
     transcript_info = {"source": "none", "files": None}
     transcript_txt = None
-    if args.no_transcribe:
-        log("3/4 转写：--no-transcribe，跳过")
-    elif kind == "cache":
-        # 纯离线：直接用缓存里的纯音频本地转写
-        if not has_audio:
-            log("3/4 转写：缓存中无纯音频文件，source=none")
-        else:
-            log(f"3/4 转写：使用缓存纯音频 + {args.engine} (model={args.model})")
-            audio_source_offset = timeline.get("audio_minus_video_start")
-            tr_args = add_window(
-                ["--audio", audio_path, "--out-dir", str(run_dir),
-                 "--engine", args.engine, "--model", args.model,
-                 "--language", args.language, "--device", args.device]
-            )
-            if isinstance(audio_source_offset, (int, float)) and not isinstance(
-                audio_source_offset, bool
-            ):
-                tr_args += ["--source-offset", str(audio_source_offset)]
-            tr = step(
-                "transcribe.py", tr_args,
-                "3/4 缓存音频转写 (transcribe)",
-            )
-            engine_name = tr.get("engine") or args.engine
-            transcript_info = {
-                "source": engine_name,
-                "model": tr.get("model"),
-                "language": tr.get("language"),
-                "device": tr.get("device"),
-                "compute_type": tr.get("compute_type"),
-                "segments": tr.get("segments"),
-                "window": tr.get("window"),
-                "timeline": tr.get("timeline"),
-                "audio": tr.get("audio"),
-                "files": {"srt": tr.get("srt"), "txt": tr.get("txt"), "json": tr.get("json")},
-            }
-            transcript_txt = tr.get("txt")
-    else:
-        cap = None if args.force_whisper else pick_caption(captions)
-        if cap:
-            log(f"3/4 转写：使用平台字幕 lang={cap.get('lang')} kind={cap.get('kind')}")
-            tr_args = add_window(["--vtt", cap["path"], "--out-dir", str(run_dir)])
-            tr = step(
-                "transcribe.py", tr_args,
-                "3/4 解析字幕 (transcribe --vtt)",
-            )
-            transcript_info = {
-                "source": "captions",
-                "lang": cap.get("lang"),
-                "kind": cap.get("kind"),
-                "segments": tr.get("segments"),
-                "window": tr.get("window"),
-                "timeline": tr.get("timeline"),
-                "files": {"srt": tr.get("srt"), "txt": tr.get("txt"), "json": tr.get("json")},
-            }
-            transcript_txt = tr.get("txt")
-        elif not has_audio:
-            # 无音频流且无字幕可转，标记 none 而不是让 transcribe 报错
-            log("3/4 转写：无音频流且无可用字幕，source=none")
-        else:
-            reason = "--force-whisper" if args.force_whisper else "无可用字幕"
-            log(f"3/4 转写：{reason}，使用 {args.engine} (model={args.model}, lang={args.language})")
-            tr_args = add_window(
-                ["--video", video_path, "--out-dir", str(run_dir),
-                 "--engine", args.engine, "--model", args.model,
-                 "--language", args.language, "--device", args.device]
-            )
-            tr = step(
-                "transcribe.py", tr_args,
-                "3/4 语音转写 (transcribe)",
-            )
-            engine_name = tr.get("engine") or args.engine  # faster-whisper | sensevoice
-            transcript_info = {
-                "source": engine_name,
-                "model": tr.get("model"),
-                "language": tr.get("language"),
-                "device": tr.get("device"),
-                "compute_type": tr.get("compute_type"),
-                "segments": tr.get("segments"),
-                "window": tr.get("window"),
-                "timeline": tr.get("timeline"),
-                "audio": tr.get("audio"),
-                "files": {"srt": tr.get("srt"), "txt": tr.get("txt"), "json": tr.get("json")},
-            }
-            transcript_txt = tr.get("txt")
-
     # ---- 4/4 frames：抽帧 ------------------------------------------------
     frames_info = {
         "count": 0,
@@ -593,42 +516,6 @@ def process_one(args: argparse.Namespace, ctx: dict) -> dict:
         "json": None,
         "passes": [],
     }
-    if args.no_frames:
-        log("4/4 抽帧：--no-frames，跳过")
-    elif not has_video:
-        log("4/4 抽帧：输入无视频流（纯音频），自动跳过")
-    else:
-        fr_args = ["--video", video_path, "--out-dir", str(run_dir),
-                   "--width", str(args.width), "--mode", args.mode,
-                   "--pass-id", "base"]
-        if args.start is not None:
-            fr_args += ["--start", str(args.start)]
-        if args.end is not None:
-            fr_args += ["--end", str(args.end)]
-        if args.budget is not None:
-            fr_args += ["--budget", str(args.budget)]
-        if args.max_frames is not None:
-            fr_args += ["--max-frames", str(args.max_frames)]
-        if args.fps is not None:
-            fr_args += ["--fps", str(args.fps)]
-        fr = step("frames.py", fr_args, "4/4 抽帧 (frames)")
-        frames_json = fr.get("frames_json")
-        frames_dir = str(Path(frames_json).parent) if frames_json else str(run_dir / "frames")
-        base_count = fr.get("count", 0)
-        frames_info = {
-            "count": base_count,
-            "base_count": base_count,
-            "dir": frames_dir,
-            "json": frames_json,
-            "passes": [{
-                "pass_id": fr.get("pass_id") or "base",
-                "count": base_count,
-                "window": fr.get("window"),
-                "mode": args.mode,
-            }],
-        }
-
-    # ---- manifest.json 首次落盘：转写+首轮抽帧已齐，先保底，review/refine 后再更新 ----
     review_info = {"status": "pending", "json": None}
     manifest = {
         "schema_version": 2,
@@ -637,6 +524,7 @@ def process_one(args: argparse.Namespace, ctx: dict) -> dict:
         "source_kind": kind,
         "title": title,
         "duration": duration,
+        "video_duration": ctx.get("video_duration") or timeline.get("video_duration"),
         "window": {"start": start_s, "end": end_s},
         "video_path": video_path,
         "audio_path": audio_path,
@@ -664,6 +552,144 @@ def process_one(args: argparse.Namespace, ctx: dict) -> dict:
         },
     }
     manifest_path = run_dir / "manifest.json"
+    # 两个产物仅共享已准备好的媒体。Web 任务保留已完成步骤的清单。
+    partial = getattr(args, "keep_partial", False)
+    errors = {}
+    try:
+        if args.no_transcribe:
+            log("3/4 转写：--no-transcribe，跳过")
+        elif kind == "cache":
+            # 纯离线：直接用缓存里的纯音频本地转写
+            if not has_audio:
+                log("3/4 转写：缓存中无纯音频文件，source=none")
+            else:
+                log(f"3/4 转写：使用缓存纯音频 + {args.engine} (model={args.model})")
+                audio_source_offset = timeline.get("audio_minus_video_start")
+                tr_args = add_window(
+                    ["--audio", audio_path, "--out-dir", str(run_dir),
+                     "--engine", args.engine, "--model", args.model,
+                     "--language", args.language, "--device", args.device]
+                )
+                if isinstance(audio_source_offset, (int, float)) and not isinstance(
+                    audio_source_offset, bool
+                ):
+                    tr_args += ["--source-offset", str(audio_source_offset)]
+                tr = step(
+                    "transcribe.py", tr_args,
+                    "3/4 缓存音频转写 (transcribe)",
+                )
+                engine_name = tr.get("engine") or args.engine
+                transcript_info = {
+                    "source": engine_name,
+                    "model": tr.get("model"),
+                    "language": tr.get("language"),
+                    "device": tr.get("device"),
+                    "compute_type": tr.get("compute_type"),
+                    "segments": tr.get("segments"),
+                    "window": tr.get("window"),
+                    "timeline": tr.get("timeline"),
+                    "audio": tr.get("audio"),
+                    "files": {"srt": tr.get("srt"), "txt": tr.get("txt"), "json": tr.get("json")},
+                }
+                transcript_txt = tr.get("txt")
+        else:
+            cap = None if args.force_whisper else pick_caption(captions)
+            if cap:
+                log(f"3/4 转写：使用平台字幕 lang={cap.get('lang')} kind={cap.get('kind')}")
+                tr_args = add_window(["--vtt", cap["path"], "--out-dir", str(run_dir)])
+                tr = step(
+                    "transcribe.py", tr_args,
+                    "3/4 解析字幕 (transcribe --vtt)",
+                )
+                transcript_info = {
+                    "source": "captions",
+                    "lang": cap.get("lang"),
+                    "kind": cap.get("kind"),
+                    "segments": tr.get("segments"),
+                    "window": tr.get("window"),
+                    "timeline": tr.get("timeline"),
+                    "files": {"srt": tr.get("srt"), "txt": tr.get("txt"), "json": tr.get("json")},
+                }
+                transcript_txt = tr.get("txt")
+            elif not has_audio:
+                # 无音频流且无字幕可转，标记 none 而不是让 transcribe 报错
+                log("3/4 转写：无音频流且无可用字幕，source=none")
+            else:
+                reason = "--force-whisper" if args.force_whisper else "无可用字幕"
+                log(f"3/4 转写：{reason}，使用 {args.engine} (model={args.model}, lang={args.language})")
+                tr_args = add_window(
+                    ["--video", video_path, "--out-dir", str(run_dir),
+                     "--engine", args.engine, "--model", args.model,
+                     "--language", args.language, "--device", args.device]
+                )
+                tr = step(
+                    "transcribe.py", tr_args,
+                    "3/4 语音转写 (transcribe)",
+                )
+                engine_name = tr.get("engine") or args.engine  # faster-whisper | sensevoice
+                transcript_info = {
+                    "source": engine_name,
+                    "model": tr.get("model"),
+                    "language": tr.get("language"),
+                    "device": tr.get("device"),
+                    "compute_type": tr.get("compute_type"),
+                    "segments": tr.get("segments"),
+                    "window": tr.get("window"),
+                    "timeline": tr.get("timeline"),
+                    "audio": tr.get("audio"),
+                    "files": {"srt": tr.get("srt"), "txt": tr.get("txt"), "json": tr.get("json")},
+                }
+                transcript_txt = tr.get("txt")
+    except EpisodeFailed as exc:
+        if not partial:
+            raise
+        errors["transcript_error"] = str(exc)
+        transcript_info = {"source": "failed", "files": None, "error": str(exc)}
+    manifest["transcript"] = transcript_info
+    if partial:
+        _write_json_atomic(manifest_path, manifest)
+
+    try:
+        if args.no_frames:
+            log("4/4 抽帧：--no-frames，跳过")
+        elif not has_video:
+            log("4/4 抽帧：输入无视频流（纯音频），自动跳过")
+        else:
+            fr_args = ["--video", video_path, "--out-dir", str(run_dir),
+                       "--width", str(args.width), "--mode", args.mode,
+                       "--pass-id", "base"]
+            if args.start is not None:
+                fr_args += ["--start", str(args.start)]
+            if args.end is not None:
+                fr_args += ["--end", str(args.end)]
+            if args.budget is not None:
+                fr_args += ["--budget", str(args.budget)]
+            if args.max_frames is not None:
+                fr_args += ["--max-frames", str(args.max_frames)]
+            if args.fps is not None:
+                fr_args += ["--fps", str(args.fps)]
+            fr = step("frames.py", fr_args, "4/4 抽帧 (frames)")
+            frames_json = fr.get("frames_json")
+            frames_dir = str(Path(frames_json).parent) if frames_json else str(run_dir / "frames")
+            base_count = fr.get("count", 0)
+            frames_info = {
+                "count": base_count,
+                "base_count": base_count,
+                "dir": frames_dir,
+                "json": frames_json,
+                "passes": [{
+                    "pass_id": fr.get("pass_id") or "base",
+                    "count": base_count,
+                    "window": fr.get("window"),
+                    "mode": args.mode,
+                }],
+            }
+    except EpisodeFailed as exc:
+        if not partial:
+            raise
+        errors["frames_error"] = str(exc)
+        frames_info["error"] = str(exc)
+    manifest["frames"] = frames_info
     _write_json_atomic(manifest_path, manifest)
     log(f"  manifest 已写入: {manifest_path}")
 
@@ -747,9 +773,9 @@ def process_one(args: argparse.Namespace, ctx: dict) -> dict:
     _write_json_atomic(manifest_path, manifest)
 
     # ---- 最终结果 ----------------------------------------------------------
-    log("✅ 完成")
+    log("部分步骤失败，已保留其余结果" if errors else "✅ 完成")
     return {
-        "ok": True,
+        "ok": True, "partial": bool(errors), **errors,
         "run_dir": str(run_dir),
         "manifest": str(manifest_path),
         "transcript_txt": transcript_txt,
@@ -834,6 +860,7 @@ def run_multi_episodes(args: argparse.Namespace, base: dict, dl_first: dict,
                 "kind": "url",
                 "title": dl.get("title") or base["title"],
                 "duration": recheck.get("duration") or dl.get("duration") or base["duration"],
+                "video_duration": recheck.get("video_duration"),
                 "has_video": recheck.get("has_video", base["has_video"]),
                 "has_audio": recheck.get("has_audio", base["has_audio"]),
                 "video_path": video_path,
@@ -845,6 +872,9 @@ def run_multi_episodes(args: argparse.Namespace, base: dict, dl_first: dict,
             })
             record.update({
                 "ok": True,
+                "transcript_error": result.get("transcript_error"),
+                "frames_error": result.get("frames_error"),
+                "transcript_source": result.get("transcript_source"),
                 "transcript_txt": result.get("transcript_txt"),
                 "frames_json": result.get("frames_json"),
                 "frame_count": result.get("frame_count"),
@@ -893,6 +923,8 @@ def main() -> None:
                 fail(f"--budget 需为 auto 或 1–{CUSTOM_FRAME_LIMIT} 的整数")
         except ValueError:
             fail("--budget 必须是 auto 或整数")
+    if args.refine_plan and args.refine_pass_id in ("base", "kw1"):
+        fail("补帧轮次标识 base、kw1 为系统保留，请使用 r1 或 r2")
     if args.step_timeout < 0:
         fail("--step-timeout 不能为负数")
     if args.max_extra_frames < 1:
@@ -914,7 +946,8 @@ def main() -> None:
     step_timeout = None if args.step_timeout == 0 else args.step_timeout
 
     def step(script: str, cli_args: list, label: str, fatal: bool = True):
-        return run_step(script, cli_args, label, fatal=fatal, timeout=step_timeout)
+        return run_step(script, cli_args, label, fatal=fatal, timeout=step_timeout,
+                        raise_on_fail=args.keep_partial and script in ("transcribe.py", "frames.py"))
 
 
     # ---- 变量初始化 --------------------------------------------------------
@@ -996,6 +1029,7 @@ def main() -> None:
             "kind": kind,
             "title": title,
             "duration": duration,
+            "video_duration": probe.get("video_duration"),
             "has_video": has_video,
             "has_audio": has_audio,
             "video_path": video_path,
@@ -1073,6 +1107,7 @@ def main() -> None:
         "kind": "url",
         "title": dl.get("title") or title,
         "duration": recheck.get("duration") or dl.get("duration") or duration,
+        "video_duration": recheck.get("video_duration"),
         "has_video": recheck.get("has_video", has_video),
         "has_audio": recheck.get("has_audio", has_audio),
         "video_path": video_path,

@@ -40,7 +40,7 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 __all__ = [
     "skill_root", "tools_dir", "runs_dir", "find_tool", "run",
@@ -71,6 +71,22 @@ def runs_dir() -> Path:
 # ---------------------------------------------------------------- 隐私
 
 _HTTP_URL_RE = re.compile(r"https?://[^\s<>\"']+", flags=re.IGNORECASE)
+
+
+def bili_part(url):
+    """仅认可 B 站链接中唯一、合法的分 P 编号。"""
+    if not str(url).lower().startswith(("http://", "https://")):
+        return None
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if host != "bilibili.com" and not host.endswith(".bilibili.com"):
+        return None
+    values = [v for k, v in parse_qsl(parts.query, keep_blank_values=True) if k == "p"]
+    if not values:
+        return None
+    if len(values) != 1 or not re.fullmatch("[1-9][0-9]{0,8}", values[0]):
+        raise ValueError("链接中的分 P 参数无效，请使用合集链接重新选集")
+    return values[0]
 
 
 def redact_url(value: str) -> str:

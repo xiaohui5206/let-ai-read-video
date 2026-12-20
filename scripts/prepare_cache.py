@@ -284,7 +284,7 @@ def build_timeline_metadata(video, audio):
         float(audio_start) - float(video_start)
         if audio_start is not None and video_start is not None else None
     )
-    video_duration = video.get("duration") if video else None
+    video_duration = ((video.get("video") or {}).get("duration") or video.get("duration")) if video else None
     audio_duration = audio.get("duration") if audio else None
     return {
         "unit": "seconds",
@@ -296,6 +296,23 @@ def build_timeline_metadata(video, audio):
         "audio_duration": audio_duration,
         "duration": video_duration if video_duration is not None else audio_duration,
     }
+
+
+def single_episode_root(root, files):
+    """按最近的分集元数据划分，同一集内允许音频和视频分目录。"""
+    groups = set()
+    for file in files:
+        parent = file.parent
+        while parent != root and not (parent / "videoInfo.json").is_file():
+            parent = parent.parent
+        if parent == root and not (root / "videoInfo.json").is_file():
+            parent = file.parent
+            if parent != root and parent.name.lower() in ("audio", "video"):
+                parent = parent.parent
+        groups.add(parent)
+    if len(groups) != 1:
+        die("目录包含多集或无法确认音画属于同一集，请选择单集缓存目录")
+    return groups.pop()
 
 
 def main(argv=None):
@@ -313,6 +330,7 @@ def main(argv=None):
     m4s_files = sorted(src_dir.rglob("*.m4s"))
     if not m4s_files:
         die(f"目录内未找到 .m4s 缓存文件: {src_dir}")
+    episode_root = single_episode_root(src_dir, m4s_files)
     log(f"发现 {len(m4s_files)} 个 m4s 文件")
 
     ffprobe = find_tool("ffprobe")
@@ -360,13 +378,13 @@ def main(argv=None):
 
     # 元数据（可选）
     meta = {}
-    info_file = src_dir / "videoInfo.json"
+    info_file = episode_root / "videoInfo.json"
     if info_file.is_file():
         try:
             meta = json.loads(info_file.read_text(encoding="utf-8", errors="replace"))
         except Exception as e:
             log(f"⚠️ videoInfo.json 解析失败（忽略）: {e}")
-    title = meta.get("title") or meta.get("groupTitle") or src_dir.name
+    title = meta.get("title") or meta.get("groupTitle") or episode_root.name
     if meta.get("groupTitle") and meta.get("title") and meta["groupTitle"] != meta["title"]:
         title = f"{meta['groupTitle']} - {meta['title']}"
     duration = duration or meta.get("duration")

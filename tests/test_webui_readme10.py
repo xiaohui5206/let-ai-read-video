@@ -72,7 +72,7 @@ class ReliabilityTests(unittest.TestCase):
         webui.annotate_artifact_status(job)
         self.assertEqual(webui.summarize_artifact_status(job)[0], "error")
 
-    def test_keyword_exception_marks_selected_frame_failed(self):
+    def test_keyword_exception_is_partial_without_hiding_base_frames(self):
         job = webui.Job("single", ["video.mp4"], True, True, keywords=["test"],
                         auto_pdf=False)   # 本测试聚焦锁帧失败，不起真实 PDF 子进程
         job.results = [self.result()]
@@ -80,7 +80,8 @@ class ReliabilityTests(unittest.TestCase):
             webui.run_postprocess(job)
         webui.annotate_artifact_status(job)
         self.assertEqual(webui.summarize_artifact_status(job)[0], "partial")
-        self.assertIn("test failure", job.results[0]["frames_error"])
+        self.assertIn("test failure", job.results[0]["keyword_warning"])
+        self.assertEqual(job.results[0]["artifacts"]["frames"]["status"], "succeeded")
 
     def test_run_job_persists_postprocess_failure_status(self):
         store = webui_jobs.JobStore(self.root / "jobs.db")

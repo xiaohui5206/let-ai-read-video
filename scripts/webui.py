@@ -90,7 +90,7 @@ def build_watch_command(url, want_transcript=True, want_frames=True, item=None,
     model → --model（转写模型 tiny/small/medium，仅 want_transcript 时透传，
     与关键帧无关；v2.1.0）。
     frame_rule（关键帧截取原则，仅 want_frames 时生效）：
-      {"type": "count", value: N}    → --budget N（目标 N 帧，仍受 2fps/100 硬上限）
+      {"type": "count", value: N}    → --budget N（目标 N 帧，基础轮最高 2fps）
       {"type": "interval", value: X} → 不在此拼参：watch.py 以 --no-frames 跑，
                                        抽帧由 webui 按显式时间点调 frames.py
                                        --times-json 执行（见 run_interval_frames）
@@ -131,7 +131,7 @@ def extract_results(result, url):
     """把 watch.py 的 RESULT_JSON 统一展开为 results 列表。
 
     单集格式直接取字段；多P聚合格式 {ok, episodes, ...} 把 episodes[] 逐集展开
-    （聚合记录没有 title/frame_count，标题以「第 N 集」兜底，frame_count 置 None）。
+    （聚合记录标题以「第 N 集」兜底，兼容不含 frame_count 的旧结果）。
     url 一律脱敏展示（common.redact_url：去凭据/查询串/fragment，T05）。
     """
     results = []
@@ -149,7 +149,7 @@ def extract_results(result, url):
                 "transcript_source": ep.get("transcript_source"),
                 "frames_dir": str(Path(frames_json).parent) if frames_json else None,
                 "frames_json": frames_json,
-                "frame_count": None,
+                "frame_count": ep.get("frame_count"),
                 "has_video": ep.get("has_video"),
                 "has_audio": ep.get("has_audio"),
             }
@@ -215,6 +215,9 @@ def _weighted_percent(job, channel):
     """总体进度 = (已完成项数 + 当前项内进度/100) / 总项数；总数未知退回当前项内进度。"""
     if job.items_total:
         done = min(job.items_done, job.items_total)
+        if channel is job.progress["frames"] and job.frame_rule.get("type") == "interval":
+            # watch.py 在间隔抽帧开始前就会报告完成，单独计算已抽帧的集数。
+            done = job.interval_completed
         pct = (done + channel["intra"] / 100.0) / job.items_total * 100.0
         return round(min(100.0, pct), 1)
     return channel["intra"]
@@ -307,6 +310,11 @@ def update_progress(job, line):
                     ("frames", job.want_frames, job.frames_postprocess_pending())):
                 ch = job.progress[key]
                 if not selected or ch["state"] != "running":
+                    continue
+                if key == "frames" and job.frame_rule.get("type") == "interval":
+                    ch["intra"] = 0.0
+                    ch["percent"] = _weighted_percent(job, ch)
+                    ch["stage"] = "等待间隔抽帧"
                     continue
                 final_item = bool(job.items_total) and job.items_done >= job.items_total
                 if final_item and not has_pp:
@@ -401,6 +409,7 @@ class Job:
         # 已完成项数、当前项序号
         self.items_total = None if mode == "multi" else len(urls)
         self.items_done = 0
+        self.interval_completed = 0
         self.current_item = 1
         # 双通道进度：{transcript, frames} × {state, percent, intra, stage}；
         # state: idle|running|done|error|skipped（未选通道创建即 skipped）
@@ -584,14 +593,17 @@ def interval_points(duration, interval):
     """
     duration = float(duration)
     interval = float(interval)
+    if not math.isfinite(duration) or not math.isfinite(interval):
+        raise ValueError("时长与间隔必须是有限数值")
     if duration <= 0 or interval <= 0:
         return []
-    pts = []
-    t = 0.0
-    while t < duration - 1e-3:
-        pts.append(round(t, 3))
-        t += interval
-    return pts
+    count = max(0, math.ceil((duration - 1e-3) / interval))
+    limit = common.CUSTOM_FRAME_LIMIT
+    if count > limit:
+        suggested = math.ceil(duration / limit * 2) / 2
+        advice = f"将间隔调至 {suggested:g} 秒或" if suggested <= 600 else ""
+        raise ValueError(f"每 {interval:g} 秒预计 {count} 帧，超过单集 {limit} 帧上限。请{advice}改用目标帧数。")
+    return [round(i * interval, 3) for i in range(count)]
 
 
 def _run_frames_step(job, cmd):
@@ -638,7 +650,7 @@ def _run_cancellable_command(job, cmd, timeout=30, **kwargs):
 def run_interval_frames(job, entry):
     """C03 间隔模式抽帧：显式时间点走 frames.py --times-json 基础轮（禁场景点混入）。
 
-    超 frames.py 定向硬上限 min(2fps折算, 100 帧) 时截断并记日志；
+    超过单集上限时给出调整建议，保留其他产物；
     结果回写 entry 的 frames_json/frames_dir/frame_count；失败记 entry["frames_error"]。
     """
     run_dir = Path(entry["run_dir"])
@@ -655,11 +667,12 @@ def run_interval_frames(job, entry):
         entry["frames_error"] = "时长未知或视频缺失"
         return
     interval = float(job.frame_rule["value"])
-    pts = interval_points(duration, interval)
-    cap = max(1, min(100, int(float(duration) * 2)))   # 与 frames.py 定向硬上限一致
-    if len(pts) > cap:
-        job.log(f"[webui] 间隔抽帧计划 {len(pts)} 帧超出 2fps/100 帧硬上限，截断到前 {cap} 帧")
-        pts = pts[:cap]
+    try:
+        pts = interval_points(duration, interval)
+    except (ValueError, OverflowError, TypeError) as exc:
+        entry["frames_error"] = str(exc)
+        job.log(f"[webui] {run_dir.name} 间隔抽帧未执行：{exc}")
+        return
     if not pts:
         entry["frames_error"] = "无可抽帧时间点"
         return
@@ -679,7 +692,18 @@ def run_interval_frames(job, entry):
         if result.get("frames_json"):
             entry["frames_dir"] = str(Path(result["frames_json"]).parent)
         entry["frame_count"] = result.get("count", len(pts))
-        job.log(f"[webui] 间隔抽帧完成：{result.get('count')} 帧")
+        count = entry["frame_count"]
+        if count < len(pts):
+            entry["frame_notice"] = f"计划 {len(pts)} 帧，实际截取 {count} 帧。请检查源帧率和抽帧日志。"
+        manifest["frames"] = {
+            "count": count, "base_count": count, "dir": entry.get("frames_dir"),
+            "json": entry["frames_json"],
+            "passes": [{"pass_id": "base", "count": count, "window": result.get("window"),
+                        "mode": "interval", "interval": interval}],
+        }
+        manifest.setdefault("params", {}).update(no_frames=False, mode="interval", interval=interval)
+        _write_json_atomic(run_dir / "manifest.json", manifest)
+        job.log(f"[webui] 间隔抽帧完成：{count} 帧")
     else:
         err = (result or {}).get("error") or "frames.py 未输出 RESULT_JSON"
         entry["frames_error"] = err
@@ -825,7 +849,7 @@ def keyword_lock_frames(job):
     结果写入 result["keyword"] = {matched, added}；0 命中记日志不报错。
     """
     for r in job.results:
-        if not r.get("ok") or not r.get("run_dir"):
+        if not r.get("ok") or not r.get("run_dir") or r.get("frames_error"):
             continue
         run_dir = Path(r["run_dir"])
         manifest_path = run_dir / "manifest.json"
@@ -1032,9 +1056,12 @@ def dedup_frames(job, extract_fn=None, detail_fn=None):
         kept = 0
         dropped_list = []
         skipped_kw = 0
-        for e in sorted(entries, key=_entry_t):
+        for index, e in enumerate(sorted(entries, key=_entry_t), 1):
             if SCHED.is_cancelled(job.id):
                 return
+            if len(entries) > 100 and (index == 1 or index % 10 == 0 or index == len(entries)):
+                with job._lock:
+                    job.progress["frames"]["stage"] = f"检查重复帧 {index}/{len(entries)}"
             if not isinstance(e, dict) or e.get("dropped") or not e.get("file"):
                 continue
             if e.get("pass_id") == KEYWORD_PASS_ID or e.get("keyword_locked"):
@@ -1240,7 +1267,7 @@ def run_postprocess(job):
             job.log(f"[webui] 关键字锁帧失败: {exc}")
             for r in job.results:
                 if r.get("ok"):
-                    r["frames_error"] = f"关键字锁帧失败: {exc}"
+                    r.setdefault("frames_error", f"关键字锁帧失败: {exc}")
     if SCHED.is_cancelled(job.id):
         return
     if job.want_frames and job.dedup.get("enabled"):
@@ -1250,7 +1277,7 @@ def run_postprocess(job):
             job.log(f"[webui] 关键帧去重失败: {exc}")
             for r in job.results:
                 if r.get("ok"):
-                    r["frames_error"] = f"关键帧去重失败: {exc}"
+                    r.setdefault("frames_error", f"关键帧去重失败: {exc}")
     if SCHED.is_cancelled(job.id):
         return
     try:
@@ -1456,10 +1483,28 @@ def run_job(job):
                 # C05：多集总数以聚合 RESULT 为准（all 模式探测后才可知）
                 with job._lock:
                     job.items_total = result.get("total") or job.items_total
-            if interval_mode:
-                for e in entries:
-                    if e.get("ok") and e.get("run_dir"):
-                        run_interval_frames(job, e)
+            for e in entries:
+                if SCHED.is_cancelled(job.id):
+                    break
+                if interval_mode:
+                    if e.get("ok") and e.get("run_dir") and e.get("has_video") is not False:
+                        try:
+                            run_interval_frames(job, e)
+                        except OSError as exc:
+                            e["frames_error"] = f"间隔抽帧写入失败：{exc}"
+                    with job._lock:
+                        job.interval_completed += 1
+                        fr = job.progress["frames"]
+                        fr["intra"] = 0.0
+                        fr["percent"] = min(99.0, _weighted_percent(job, fr))
+                elif (job.want_frames and job.frame_rule.get("type") == "count"
+                      and e.get("ok") and e.get("has_video") is not False
+                      and isinstance(e.get("frame_count"), int)
+                      and e["frame_count"] < job.frame_rule["value"]):
+                    e["frame_notice"] = (f"目标 {job.frame_rule['value']} 帧，实际截取 {e['frame_count']} 帧。"
+                                         "基础抽帧每秒最多 2 帧，源帧率和解码情况也会影响数量。")
+                if e.get("frame_notice"):
+                    job.log("[webui] " + e["frame_notice"])
             # T03：成功产物回填媒体缓存 + manifest 记 reused_from（版本记录）
             if cache_key and STORE is not None and len(entries) == 1:
                 _record_media_cache(cache_key, entries, reused_from)
@@ -1742,7 +1787,7 @@ def validate_job_request(payload):
     if not want_frames:
         payload = dict(payload, frame_rule=None, keyword=None, dedup=None, frame_width=None)
 
-    # ---- 关键帧截取原则：default / count(1–100) / interval(0.5–600 秒) ----
+    # ---- 关键帧截取原则：default / count / interval(0.5–600 秒) ----
     raw_rule = payload.get("frame_rule")
     if raw_rule is None:
         frame_rule = {"type": "default"}
@@ -1755,16 +1800,17 @@ def validate_job_request(payload):
         elif ftype == "count":
             value = raw_rule.get("value")
             # 严格整数：拒绝 bool 与小数（1.8 不允许 int() 截断，C03）
+            count_error = f"自定义帧数需为 1–{common.CUSTOM_FRAME_LIMIT} 的整数"
             if isinstance(value, bool):
-                return None, "自定义帧数需为 1–100 的整数"
+                return None, count_error
             if isinstance(value, float) and not value.is_integer():
-                return None, "自定义帧数需为 1–100 的整数（不接受小数）"
+                return None, count_error + "（不接受小数）"
             try:
                 n = int(value)
-            except (TypeError, ValueError):
-                return None, "自定义帧数需为 1–100 的整数"
-            if not (1 <= n <= 100):
-                return None, "自定义帧数需为 1–100 的整数"
+            except (TypeError, ValueError, OverflowError):
+                return None, count_error
+            if not (1 <= n <= common.CUSTOM_FRAME_LIMIT):
+                return None, count_error
             frame_rule = {"type": "count", "value": n}
         elif ftype == "interval":
             value = raw_rule.get("value")
@@ -1772,7 +1818,7 @@ def validate_job_request(payload):
                 return None, "自定义间隔需为 0.5–600 秒"
             try:
                 x = float(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return None, "自定义间隔需为 0.5–600 秒"
             if not (0.5 <= x <= 600):
                 return None, "自定义间隔需为 0.5–600 秒"

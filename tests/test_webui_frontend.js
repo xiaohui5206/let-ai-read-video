@@ -13,6 +13,28 @@ function load(name, context) {
 }
 
 let cases = 0;
+const html = fs.readFileSync(path.join(__dirname, '../webui/index.html'), 'utf8');
+const frameLimit = Number(html.match(/id="frame-count"[^>]+max="(\d+)"/)[1]);
+assert.equal(frameLimit, 3000);
+const planFrames = load('planFrames', {});
+assert.equal(planFrames('count', 300, 300, frameLimit).count, 300);
+assert.equal(planFrames('count', 3000, 10, frameLimit).count, 20);
+assert.equal(planFrames('interval', 0.5, 1500, frameLimit).count, 3000);
+assert.match(planFrames('interval', 0.5, 1501, frameLimit).note, /1 秒/);
+assert.equal(planFrames('interval', 1, null, frameLimit).count, null);
+cases++;
+const validateFrames = load('clientValidate', {
+  currentSource: 'file', frameLimit, planFrames, knownDuration: () => 1501,
+  kwEnabled: {checked:false}, fieldErr() {}
+});
+for (const [type, value, ok] of [['count','101',true],['count','3000',true],['count','3001',false],
+                               ['count','2.5',false],['interval','0.5',false],['interval','1',true]]) {
+  const request = {url:'test.mp4', want_frames:true, frame_rule:{type,value}};
+  assert.equal(validateFrames(request, 'frames'),ok);
+  if (ok) assert.equal(request.frame_rule.value, Number(value));
+}
+assert.equal(validateFrames({url:'test.mp4', want_frames:false},'transcript'),true);
+cases++;
 const payloadContext = {
   currentSource: 'file', cleanPath: x => x.trim(), $: () => ({value:' test.mp4 '}),
   currentModel: () => 'medium',

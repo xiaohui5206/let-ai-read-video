@@ -5,10 +5,10 @@ frames.py — video-watch 自适应抽帧 CLI
 
 三种模式（--mode）：
   scene   仅用 ffmpeg 场景检测：-vf "select='gt(scene,0.3)',showinfo"，解析 showinfo 的 pts_time
-  uniform 在 [start, end] 窗口均匀取 N 个“段中心”时间点
-  auto    至少一半预算作为均匀时间骨架；其余场景点与补点按最大间距选择（默认）
+  uniform 在 [start, end) 窗口均匀取 N 个时间点
+  auto    至少一半预算用于均匀取样，小任务按最大间距补点，大任务按时间段融合场景点
 
-预算 N：--budget auto 走 common.frame_budget；再受全局硬上限 2fps / 100 帧约束，
+预算 N：--budget auto 按时长自动分档（≤100 帧），自定义首轮最多 3000 帧，基础模式最高 2fps。
 --fps / --max-frames 只能在此基础上继续收紧。
 
 定向补帧：--times-json 接受 JSON 数组，或
@@ -23,6 +23,7 @@ stdout 最后一行：RESULT_JSON: {"ok": true, "count": N, "frames_json": ..., 
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 import json
 import math
 import os
@@ -45,8 +46,10 @@ try:
     find_tool = common.find_tool
     parse_time = common.parse_time
     frame_budget = common.frame_budget
+    CUSTOM_FRAME_LIMIT = common.CUSTOM_FRAME_LIMIT
     fmt_ts = common.fmt_ts
 except Exception:  # pragma: no cover - common 缺失时的最小兜底实现
+    CUSTOM_FRAME_LIMIT = 3000
 
     def find_tool(name):
         """工具查找：<SKILL>/tools/<name>.exe → PATH。"""
@@ -115,7 +118,7 @@ HARD_FPS = 2.0      # 全局帧率硬上限
 TARGETED_HARD_FPS = 4.0  # --times-json 定向补帧的局部帧率硬上限
 TARGETED_MIN_GAP = 0.25  # 定向补帧最小间隔；基础规划仍使用 MIN_GAP
 ACTUAL_COLLISION_GAP = 0.001  # 请求已限频；这里只合并落到同一实际帧的结果
-HARD_FRAMES = 100   # 全局帧数硬上限
+APPEND_LIMIT = 100  # 定向追加保留原有的单轮约束
 
 
 # ---------------------------------------------------------------------------
@@ -214,8 +217,11 @@ def dedupe_gap(pts, gap):
 
 
 def uniform_points(start, end, n):
-    """[start,end] 内 n 个均匀“段中心”点（避开窗口端点，防止 EOF 处取不到帧）。"""
+    """均匀段中心取点。大批量密集抽取时留足半秒尾量，2fps 素材也能命中末帧。"""
     step = (end - start) / n
+    if n > 100 and step < 2 * MIN_GAP:
+        offset = max(0, step - MIN_GAP)
+        return [start + offset + i * step for i in range(n)]
     return [start + (i + 0.5) * step for i in range(n)]
 
 
@@ -273,6 +279,23 @@ def plan_points(mode, scene_pts, start, end, n):
             return [(t, "uniform") for t in uniform_points(start, end, n)]
         pts = even_subsample(scene_pts, n) if len(scene_pts) > n else scene_pts
         return [(t, "scene") for t in pts]
+
+    if n > 100:
+        # 大任务按时间格分配，每隔一格允许向最近的场景点移动。
+        # 限制偏移幅度，避免密集场景挤占片尾或规划耗时随帧数立方增长。
+        centers = uniform_points(start, end, n)
+        radius = max(0.0, ((end - start) / n - MIN_GAP) / 2)
+        scenes = sorted(scene_pts)
+        points = []
+        for i, t in enumerate(centers):
+            if i % 2 and scenes:
+                j = bisect_left(scenes, t)
+                nearest = min(scenes[max(0, j-1):j+1], key=lambda x: (abs(t-x), -x))
+                if abs(t-nearest) <= radius and nearest <= end - MIN_GAP:
+                    points.append((nearest, "scene"))
+                    continue
+            points.append((t, "uniform"))
+        return points
 
     # auto：先锁定至少 50% 的均匀时间骨架，确保全片（尤其片尾）有覆盖。
     backbone_n = max(1, (n + 1) // 2)
@@ -377,18 +400,27 @@ def load_times_spec(path):
     return points, envelope_pass_id
 
 
+def reserve_time(anchors, t, gap):
+    """有序时间表只查左右相邻点。保留先请求的点，允许恰好相隔 gap。"""
+    i = bisect_left(anchors, t)
+    if ((i and t - anchors[i-1] < gap - 1e-9)
+            or (i < len(anchors) and anchors[i] - t < gap - 1e-9)):
+        return False
+    anchors.insert(i, t)
+    return True
+
+
 def dedupe_target_points(points, occupied=(), gap=MIN_GAP):
     """按请求顺序去掉与既有/已保留时间过近的定向点，返回 (kept, skipped)。"""
-    anchors = [float(t) for t in occupied]
+    anchors = sorted(float(t) for t in occupied)
     kept = []
     skipped = 0
     for point in points:
         t = float(point["t"])
-        if any(abs(t - anchor) < gap - 1e-9 for anchor in anchors):
+        if not reserve_time(anchors, t, gap):
             skipped += 1
             continue
         kept.append(point)
-        anchors.append(t)
     kept.sort(key=lambda item: item["t"])
     return kept, skipped
 
@@ -529,6 +561,51 @@ def extract_one(ffmpeg, video, t, width, out_path):
     return False, last_err, None
 
 
+def extract_batch(ffmpeg, video, items):
+    """密集取帧共享一次解码。按 selected_n 逐点匹配首个不早于目标的 PTS。
+
+    遇到稀疏取样、时基异常或不支持滤镜的 FFmpeg，沿用精确单帧路径。
+    """
+    width = items[0]["width"]
+    start = round(items[0]["requested_t"], 3)
+    offsets = [round(r["requested_t"] - start, 3) for r in items]
+    if (len(items) >= 4 and offsets[-1] <= 8 * len(items)
+            and all(r["width"] == width for r in items)):
+        first = items[0]["path"]
+        pattern = first.with_name(first.stem + "_%03d.jpg")
+        files = [first.with_name(first.stem + f"_{i:03d}.jpg") for i in range(len(items))]
+        expr = "+".join(f"eq(selected_n,{i})*gte(t+0.000001,{t:.3f})"
+                        for i, t in enumerate(offsets))
+        filters = f"select='{expr}',showinfo"
+        if width and width > 0:
+            filters += f",scale={width}:-2"
+        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-loglevel", "info",
+               "-ss", f"{start:.3f}", "-t", f"{offsets[-1] + 2:.3f}", "-i", video,
+               "-an", "-sn", "-vf", filters, "-fps_mode", "passthrough", "-frames:v", str(len(items)),
+               "-q:v", "3", "-start_number", "0", "-y", str(pattern)]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=180)
+            # showinfo 的 pts_time 只保留有限有效位，用原始 PTS 与 time_base 还原实际秒数。
+            tb = re.search(r"config in time_base:\s*(\d+)/(\d+)", proc.stderr)
+            pts = re.findall(r"\bn:\s*\d+\s+pts:\s*(-?\d+)\s+pts_time:", proc.stderr)
+            if (proc.returncode == 0 and tb and int(tb[2]) and len(pts) == len(items)
+                    and all(f.is_file() and f.stat().st_size for f in files)):
+                times = [int(p) * int(tb[1]) / int(tb[2]) for p in pts]
+                if all(-1e-6 <= actual-target < MIN_GAP for actual, target in zip(times, offsets)):
+                    for file, item in zip(files, items):
+                        os.replace(file, item["path"])
+                    return [(True, "", start + t) for t in times]
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        finally:
+            for f in files:
+                f.unlink(missing_ok=True)
+        log(f"分组取帧未得到完整时间序列，改为逐帧提取（{start:g}s 起）")
+    return [extract_one(ffmpeg, video, r["requested_t"], r["width"], r["path"])
+            for r in items]
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -541,8 +618,8 @@ def build_parser():
     p.add_argument("--out-dir", required=True, help="输出目录；帧写入 <out-dir>/frames/")
     p.add_argument("--start", default=None, help="起始时间：秒 / MM:SS / HH:MM:SS（默认片头）")
     p.add_argument("--end", default=None, help="结束时间：秒 / MM:SS / HH:MM:SS（默认片尾）")
-    p.add_argument("--budget", default="auto", help="帧数预算：auto（按契约自动，默认）或正整数 N")
-    p.add_argument("--max-frames", type=int, default=None, help="帧数收紧上限（只能比全局 100 更严）")
+    p.add_argument("--budget", default="auto", help=f"帧数预算：auto（最多 100）或 1–{CUSTOM_FRAME_LIMIT}")
+    p.add_argument("--max-frames", type=int, default=None, help="进一步收紧本轮帧数上限")
     p.add_argument("--fps", type=float, default=None,
                    help="帧率上限：基础模式最高 2fps；--times-json 定向模式最高 4fps")
     p.add_argument("--width", type=int, default=512, help="输出帧宽度 px（默认 512，高度等比；≤0 不缩放）")
@@ -612,13 +689,15 @@ def main():
                 log(f"警告: {mode_name}模式 --fps {args.fps} 超过硬上限 "
                     f"{mode_hard_fps:g}，按 {mode_hard_fps:g} 计")
             fps_cap = min(mode_hard_fps, args.fps)
-        cap_by_fps = max(1, int(win * fps_cap + 1e-9))
-
-        hard_cap = HARD_FRAMES
+        # 显式时间点包含起点，例：1.2 秒视频可按 0.5 秒取 0、0.5、1.0。
+        # 请求间距仍由 dedupe_target_points 按 fps_cap 校验。
+        cap_by_fps = max(1, math.ceil(win * fps_cap - 1e-9) if explicit_times
+                         else int(win * fps_cap + 1e-9))
+        hard_cap = APPEND_LIMIT if args.append else CUSTOM_FRAME_LIMIT
         if args.max_frames is not None:
             if args.max_frames < 1:
                 fail(f"--max-frames 必须 ≥ 1: {args.max_frames}")
-            hard_cap = min(HARD_FRAMES, args.max_frames)
+            hard_cap = min(hard_cap, args.max_frames)
 
         # ---- 输出目录与既有索引 -------------------------------------------
         frames_dir = Path(args.out_dir).expanduser() / "frames"
@@ -657,12 +736,12 @@ def main():
                     budget = int(args.budget)
                 except ValueError:
                     fail(f"--budget 非法: {args.budget!r}（应为 auto 或正整数）")
-                if budget < 1:
-                    fail("--budget 必须 ≥ 1")
+                if not 1 <= budget <= CUSTOM_FRAME_LIMIT:
+                    fail(f"--budget 需为 1–{CUSTOM_FRAME_LIMIT} 的整数")
                 budget_desc = f"手动 {budget}"
 
             n = max(1, min(budget, cap_by_fps, hard_cap))
-            log(f"模式={args.mode}；预算={budget_desc}；2fps 上限→{cap_by_fps} 帧；"
+            log(f"模式={args.mode}；预算={budget_desc}；{fps_cap:g}fps 上限→{cap_by_fps} 帧；"
                 f"帧数硬上限→{hard_cap}；最终 N={n}")
 
             scene_pts = []
@@ -735,24 +814,25 @@ def main():
                 "path": pending_path,
             })
 
+        # 小任务及补帧保持逐点精确 seek，大任务每组最多 48 张，最多四组并行。
+        batch_size = 48 if len(planned) > 100 else 1
         results = {}
         with ThreadPoolExecutor(max_workers=4) as pool:
-            futs = {
-                pool.submit(
-                    extract_one, ffmpeg, video, item["requested_t"], item["width"], item["path"]
-                ): i
-                for i, item in enumerate(planned)
-            }
+            futs = {}
+            for i in range(0, len(planned), batch_size):
+                batch = planned[i:i + batch_size]
+                futs[pool.submit(extract_batch, ffmpeg, video, batch)] = (i, batch)
             done = 0
             for fut in as_completed(futs):
-                i = futs[fut]
+                i, batch = futs[fut]
                 try:
-                    ok, err, actual_t = fut.result()
+                    decoded = fut.result()
                 except Exception as e:  # 兜底，不让单个帧炸掉整批
-                    ok, err, actual_t = False, f"{type(e).__name__}: {e}", None
-                results[i] = {**planned[i], "ok": ok, "err": err, "actual_t": actual_t}
-                done += 1
-                if done % 10 == 0 or done == len(planned):
+                    decoded = [(False, f"{type(e).__name__}: {e}", None)] * len(batch)
+                for j, (ok, err, actual_t) in enumerate(decoded, i):
+                    results[j] = {**planned[j], "ok": ok, "err": err, "actual_t": actual_t}
+                done += len(batch)
+                if batch_size > 1 or done % 10 == 0 or done == len(planned):
                     log(f"抽帧进度 {done}/{len(planned)}")
 
         ordered = [results[i] for i in sorted(results)]
@@ -769,17 +849,15 @@ def main():
         # 此处只移除真正落到同一解码帧的结果，避免 30fps 等时间基把
         # 0.25s 请求量化成 0.233/0.267s 后误删有效帧。
         accepted = []
-        actual_anchors = [entry_time(entry) for entry in existing_entries]
+        actual_anchors = sorted(entry_time(entry) for entry in existing_entries)
         for result in sorted(successful, key=lambda item: item["actual_t"]):
             actual_t = float(result["actual_t"])
-            if any(abs(actual_t - anchor) < ACTUAL_COLLISION_GAP - 1e-9
-                   for anchor in actual_anchors):
+            if not reserve_time(actual_anchors, actual_t, ACTUAL_COLLISION_GAP):
                 if result["path"].exists():
                     result["path"].unlink()
                 log(f"实际时间去重：跳过 t={actual_t:.3f}s")
                 continue
             accepted.append(result)
-            actual_anchors.append(actual_t)
 
         # 新文件从既有最大序号之后编号；文件名与 t 均使用实际成功时间。
         new_entries = []

@@ -95,6 +95,7 @@
     ["single", "multi", "batch"].forEach(function (name) {
       $("panel-" + name).hidden = name !== currentTab;
     });
+    updateSummary();
     savePrefs();
   });
 
@@ -176,6 +177,13 @@
 
   // ================= U06 多P解析与勾选 =================
   var plChecks = [];
+  $("multi-url").addEventListener("input", function () {
+    probeInfo = null;
+    plChecks = [];
+    $("playlist-area").hidden = true;
+    $("probe-status").textContent = "";
+    updateSummary();
+  });
   $("probe-btn").addEventListener("click", function () {
     var url = $("multi-url").value.trim();
     fieldErr("err-multi", "");
@@ -184,6 +192,7 @@
     $("probe-status").textContent = "解析中（只探测不下载）…";
     apiPost("/api/probe", { input: url }).then(function (data) {
       $("probe-btn").disabled = false;
+      if ($("multi-url").value.trim() !== url) return;
       if (!data.ok) {
         $("probe-status").textContent = "";
         fieldErr("err-multi", "解析失败：" + (data.error || "未知错误"));
@@ -192,6 +201,8 @@
       probeInfo = data;
       var pl = data.playlist;
       if (!pl || !pl.items || !pl.items.length) {
+        plChecks = [];
+        updateSummary();
         $("probe-status").textContent = "单视频：" + (data.title || "") +
           (data.duration ? "（" + Math.round(data.duration) + "s）" : "") + "，无需选集";
         $("playlist-area").hidden = true;
@@ -233,6 +244,7 @@
     $("pl-summary").textContent = sel.length
       ? "已选 " + sel.length + " 集 → " + segmentsToText(sel)
       : "未选择（勾选后才生成，不会默认全跑）";
+    updateSummary();
   }
   $("pl-all").addEventListener("click", function () {
     plChecks.forEach(function (c) { c.checked = true; });
@@ -280,6 +292,7 @@
       var p = cleanPath($(inputId).value);
       if (!p) { $(hintId).textContent = ""; return; }
       apiPost("/api/check_path", { path: p }).then(function (d) {
+        if (cleanPath($(inputId).value) !== p) return;
         if (!d.ok || !d.exists) { $(hintId).textContent = "⚠ 路径不存在"; return; }
         if (expectKind && d.kind !== expectKind) {
           $(hintId).textContent = "⚠ 应为" + (expectKind === "dir" ? "目录" : "文件") +
@@ -287,6 +300,7 @@
           return;
         }
         $(hintId).textContent = "✓ 存在（" + (d.kind === "dir" ? "目录" : "文件") + "）";
+        if (inputId === "file-path") probeDuration("file", p);
       }).catch(function () { $(hintId).textContent = ""; });
     }, 400));
   }
@@ -297,6 +311,93 @@
   var kwEnabled = $("kw-enabled"), kwInput = $("kw-input");
   var dedupEnabled = $("dedup-enabled"), dedupSlider = $("dedup-threshold");
   var autoPdf = $("auto-pdf");
+  var frameLimit = Number($("frame-count").max);
+  var durationInfo = { file: null, url: null };
+  function probeDuration(source, input) {
+    var info = { pending: true };
+    durationInfo[source] = info;
+    updateSummary();
+    apiPost("/api/probe", { input: input }).then(function (data) {
+      if (data.ok && data.duration > 0) info.duration = data.duration;
+    }).catch(function () {
+      // 时长只用于估算，任务仍会用实际媒体复核。
+    }).then(function () {
+      info.pending = false;
+      if (durationInfo[source] === info) updateSummary();
+    });
+  }
+  $("probe-duration").addEventListener("click", function () {
+    var url = $("single-url").value.trim();
+    if (url) probeDuration("url", url);
+  });
+  ["single-url", "file-path"].forEach(function (id) {
+    $(id).addEventListener("input", function () {
+      durationInfo[id === "file-path" ? "file" : "url"] = null;
+      updateSummary();
+    });
+  });
+  function knownDuration() {
+    if (currentSource === "url" && currentTab === "multi" && probeInfo) {
+      var sel = selectedIndexes();
+      if (sel.length === 1 && probeInfo.playlist) {
+        var it = probeInfo.playlist.items.find(function (item) { return Number(item.index) === sel[0]; });
+        return it && it.duration;
+      }
+      return !probeInfo.playlist ? probeInfo.duration : null;
+    }
+    if (currentSource === "url" && currentTab !== "single") return null;
+    return (durationInfo[currentSource] || {}).duration;
+  }
+  function planFrames(rule, value, duration, limit) {
+    var count = null, note = "", error = "";
+    if (rule === "count") {
+      if (!Number.isInteger(value) || value < 1 || value > limit) {
+        error = "目标帧数需为 1–" + limit + " 的整数";
+      } else {
+        count = duration > 0 ? Math.min(value, Math.max(1, Math.floor(duration * 2 + 1e-9))) : value;
+        if (count < value) note = "已按每秒最多 2 帧估算，短视频可能达不到目标帧数。";
+      }
+    } else if (rule === "interval") {
+      if (!(value >= 0.5 && value <= 600)) error = "自定义间隔需为 0.5–600 秒";
+      else if (duration > 0) {
+        count = Math.ceil((duration - 0.001) / value);
+        if (count > limit) {
+          var suggested = Math.ceil(duration / limit * 2) / 2;
+          error = "预计 " + count + " 帧，超过单集 " + limit + " 帧上限";
+          note = "请" + (suggested <= 600 ? "将间隔调至 " + suggested + " 秒或" : "") + "改用目标帧数。";
+        }
+      }
+    }
+    return { count: count, note: note, error: error };
+  }
+  function showFrameEstimate(rule) {
+    var duration = knownDuration();
+    var box = $("frame-estimate"), probe = $("probe-duration");
+    var single = currentSource === "url" && currentTab === "single";
+    var info = (single || currentSource === "file") && durationInfo[currentSource];
+    box.hidden = rule === "default";
+    if (box.hidden) return;
+    probe.hidden = !single || !!duration || !$("single-url").value.trim();
+    probe.disabled = !!(info && info.pending);
+    probe.textContent = probe.disabled ? "读取中…" : "读取时长";
+    var plan = planFrames(rule, Number($("frame-" + rule).value), duration, frameLimit);
+    var count = plan.count;
+    var heading = duration ? "时长 " + fmtDur(duration) + " · " : "";
+    var notes = plan.note ? [plan.note] : [];
+    if (plan.error) heading += plan.error;
+    else {
+      heading += count === null ? "获取时长后逐集核算帧数" :
+        (duration ? "预计 " : "每集目标 ") + count + " 帧";
+      if (count && autoPdf.checked) heading += " · PDF 约 " + Math.ceil(count / 6) + " 页";
+      if (info && !info.pending && !duration) notes.push("未读到时长，将在处理时核算。");
+      if (count === null) notes.push("单集超过 " + frameLimit + " 帧会提示调整间隔。");
+      if (count >= 500) notes.push("帧数较多，处理时间和磁盘占用会增加。");
+      if (count && (keywordRequested() || dedupEnabled.checked)) notes.push("估算未计入关键字补帧和去重。");
+    }
+    box.classList.toggle("warn", !!(plan.error || plan.note || count >= 500));
+    $("estimate-total").textContent = heading;
+    $("estimate-note").textContent = notes.join(" ");
+  }
   function keywordRequested() { return kwEnabled.checked && !!kwInput.value.trim(); }
   function currentRule() { return document.querySelector('input[name="frame-rule"]:checked').value; }
   function currentModel() { return document.querySelector('input[name="model"]:checked').value; }
@@ -325,7 +426,10 @@
   document.querySelectorAll('input[name="model"]').forEach(function (r) {
     r.addEventListener("change", function () { savePrefs(); });
   });
-  autoPdf.addEventListener("change", function () { savePrefs(); });
+  autoPdf.addEventListener("change", function () { updateSummary(); savePrefs(); });
+  ["frame-count", "frame-interval"].forEach(function (id) {
+    $(id).addEventListener("input", function () { updateSummary(); savePrefs(); });
+  });
   dedupSlider.addEventListener("input", function () {
     $("dedup-val").textContent = dedupSlider.value + "%";
     updateSummary();
@@ -350,6 +454,8 @@
         : "关键字（未填写）");
     }
     $("settings-summary").textContent = "当前设置：" + parts.join(" · ");
+    fieldErr("err-frame-rule", "");
+    showFrameEstimate(rule);
   }
   function savePrefs() {
     // T01：localStorage 只存表单偏好，不作任务记录
@@ -528,20 +634,14 @@
     // U04：只生成文字稿且不做关键字帧时，不校验无关抽帧设置
     var needFramesCheck = payload.want_frames;
     if (needFramesCheck) {
-      if (payload.frame_rule.type === "count") {
-        var n = Number(payload.frame_rule.value);
-        if (!Number.isInteger(n) || n < 1 || n > 100) {
-          fieldErr("err-frame-rule", "目标帧数需为 1–100 的整数");
+      if (payload.frame_rule.type !== "default") {
+        var value = Number(payload.frame_rule.value);
+        var plan = planFrames(payload.frame_rule.type, value, knownDuration(), frameLimit);
+        if (plan.error) {
+          fieldErr("err-frame-rule", plan.error + " " + plan.note);
           return false;
         }
-        payload.frame_rule.value = n;
-      } else if (payload.frame_rule.type === "interval") {
-        var x = Number(payload.frame_rule.value);
-        if (!(x >= 0.5 && x <= 600)) {
-          fieldErr("err-frame-rule", "自定义间隔需为 0.5–600 秒");
-          return false;
-        }
-        payload.frame_rule.value = x;
+        payload.frame_rule.value = value;
       }
       if (kwEnabled.checked && !payload.keyword) {
         fieldErr("err-kw", "已启用关键字定位，请填写关键字");
@@ -841,6 +941,7 @@
     if (r.reused_from) {
       box.appendChild(el("div", "row hint", "复用同源媒体（免重复下载）"));
     }
+    if (r.frame_notice) box.appendChild(el("div", "row frame-notice", r.frame_notice));
     if (r.run_dir) {
       var row = el("div", "row");
       row.appendChild(el("span", null, "产物目录："));
@@ -1099,7 +1200,8 @@
   var readerDialog = makeDialog("reader-overlay", "reader-dialog", "reader-close");
 
   // ================= U08 帧图查看器（网格/大图/筛选/恢复） =================
-  var viewer = { entries: null, dir: null, runDir: null, showHidden: false, bigIdx: -1 };
+  var pageSize = 60;
+  var viewer = { entries: null, dir: null, runDir: null, showHidden: false, bigIdx: -1, page: 0 };
   var grid = $("frames-grid"), bigBox = $("frames-big"), bigImg = $("big-img");
 
   function visibleEntries() {
@@ -1117,18 +1219,29 @@
     $("frames-filter").textContent = viewer.showHidden ? "仅看保留" : "查看已隐藏";
     $("frames-filter").style.display =
       kept === entries.length ? "none" : "";
-    if (!entries.length) { grid.appendChild(el("div", "empty", "没有帧图")); return; }
-    var shown = 0;
-    entries.forEach(function (entry) {
-      if (entry.dropped && !viewer.showHidden) return;
-      shown++;
+    var visible = visibleEntries(), pages = Math.ceil(visible.length / pageSize);
+    viewer.page = Math.max(0, Math.min(viewer.page, pages - 1));
+    $("frames-pages").hidden = pages <= 1;
+    $("frames-dialog").scrollTop = 0;
+    var menu = $("page-select");
+    menu.innerHTML = "";
+    for (var i = 0; i < pages; i++) {
+      var option = el("option", null, "第 " + (i + 1) + " / " + pages + " 页");
+      option.value = String(i);
+      menu.appendChild(option);
+    }
+    menu.value = String(viewer.page);
+    $("page-prev").disabled = viewer.page === 0;
+    $("page-next").disabled = viewer.page >= pages - 1;
+    var first = viewer.page * pageSize;
+    visible.slice(first, first + pageSize).forEach(function (entry) {
       var t = (typeof entry.actual_t === "number") ? entry.actual_t : entry.t;
-      var cell = el("div", "thumb" + (entry.dropped ? " dropped" : ""));
+      var cell = el("button", "thumb" + (entry.dropped ? " dropped" : ""));
       var ph = el("div", "ph");
       var img = document.createElement("img");
       img.loading = "lazy";
       img.src = "/api/files?path=" + encodeURIComponent(viewer.dir + "/" + entry.file);
-      img.alt = entry.file;
+      img.alt = "";
       ph.appendChild(img);
       cell.appendChild(ph);
       var cap = entry.file + (typeof t === "number" ? "  t=" + fmtT(t) : "");
@@ -1136,13 +1249,22 @@
       cell.addEventListener("click", function () { openBig(entry); });
       grid.appendChild(cell);
     });
-    if (!shown) grid.appendChild(el("div", "empty", "没有可展示的帧（可能全部被去重剔除）"));
+    if (!visible.length) grid.appendChild(el("div", "empty", "没有可展示的帧（可能全部被去重剔除）"));
   }
+  $("page-prev").addEventListener("click", function () { viewer.page--; renderViewerGrid(); });
+  $("page-next").addEventListener("click", function () { viewer.page++; renderViewerGrid(); });
+  $("page-select").addEventListener("change", function () {
+    viewer.page = Number(this.value);
+    renderViewerGrid();
+  });
   function openBig(entry) {
+    $("frames-pages").hidden = true;
+    $("frames-dialog").scrollTop = 0;
     grid.hidden = true;
     bigBox.hidden = false;
     viewer.bigIdx = visibleEntries().indexOf(entry);
     showBig();
+    $("big-back").focus();
   }
   function showBig() {
     var list = visibleEntries();
@@ -1165,16 +1287,23 @@
     $("big-restore").onclick = function () { restoreFrame(entry); };
   }
   function backToGrid() {
+    var idx = viewer.bigIdx;
+    viewer.page = Math.max(0, Math.floor(idx / pageSize));
     viewer.bigIdx = -1;
     bigBox.hidden = true;
     grid.hidden = false;
     renderViewerGrid();
+    var cell = grid.children[idx % pageSize];
+    if (cell) cell.focus();
   }
   $("big-prev").addEventListener("click", function () { viewer.bigIdx--; showBig(); });
   $("big-next").addEventListener("click", function () { viewer.bigIdx++; showBig(); });
   $("big-back").addEventListener("click", backToGrid);
   $("frames-filter").addEventListener("click", function () {
+    viewer.page = 0;
+    var active = visibleEntries()[viewer.bigIdx];
     viewer.showHidden = !viewer.showHidden;
+    if (active) viewer.bigIdx = visibleEntries().indexOf(active);
     if (bigBox.hidden) renderViewerGrid(); else showBig();
   });
   // 大图方向键导航 + Escape 逐级退出（网格态 Escape 由 dialog 处理关闭）
@@ -1214,6 +1343,8 @@
     viewer.entries = null;   // 清空旧会话，跳转定位等异步加载完成后再设置
     viewer.dir = null;
     viewer.showHidden = false;
+    viewer.page = 0;
+    $("frames-pages").hidden = true;
     viewer.bigIdx = -1;
     grid.innerHTML = "";
     grid.hidden = false;

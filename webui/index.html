@@ -8,7 +8,7 @@
 </head>
 <body>
 <header class="topbar">
-  <div class="brand">Let AI Read Video!<span class="subtitle">视频材料工作台</span></div>
+  <div class="brand">Let AI Read Video!<span class="subtitle">视频材料工作台 · v2.2.0</span></div>
   <div class="spacer"></div>
   <button class="btn small" id="env-toggle" aria-expanded="false">
     <span class="dot ok" id="env-dot"></span>环境状态
@@ -101,6 +101,13 @@
         <button class="btn primary" data-action="both">同时生成</button>
       </div>
       <div class="settings-summary hint" id="settings-summary"></div>
+      <div id="frame-estimate" class="frame-estimate" hidden>
+        <div role="status" aria-live="polite">
+          <strong id="estimate-total"></strong>
+          <div id="estimate-note"></div>
+        </div>
+        <button class="link-btn" id="probe-duration" hidden>读取时长</button>
+      </div>
       <span class="field-err" id="err-actions"></span>
     </section>
 
@@ -156,14 +163,20 @@
       <section class="card">
         <h2>关键帧截取原则</h2>
         <div class="field">
-          <label><input type="radio" name="frame-rule" value="default" checked> 正常截取
-            <span class="hint">（按时长自动分档，上限 100 帧）</span></label>
-          <label><input type="radio" name="frame-rule" value="count" id="fr-count-radio"> 目标帧数
-            <input type="number" id="frame-count" min="1" max="100" step="1" value="100" style="width:90px" disabled aria-label="目标帧数"> 帧</label>
-          <div class="hint" id="count-est">实际最多 min(N, 时长×2, 100) 帧</div>
-          <label><input type="radio" name="frame-rule" value="interval" id="fr-interval-radio"> 自定义间隔
-            <input type="number" id="frame-interval" min="0.5" max="600" step="0.5" value="5" style="width:90px" disabled aria-label="自定义间隔秒数"> 秒</label>
-          <div class="hint" id="interval-est">严格均匀取帧（含起点 0），间隔小于 0.5 秒按 0.5 计，超 100 帧截断</div>
+          <div class="rule-row">
+            <label><input type="radio" name="frame-rule" value="default" checked> 正常截取</label>
+            <span>自动分档 · 最多 100 帧</span>
+          </div>
+          <div class="rule-row">
+            <label><input type="radio" name="frame-rule" value="count" id="fr-count-radio"> 目标帧数</label>
+            <span><input type="number" id="frame-count" min="1" max="3000" step="1" value="100" disabled aria-label="目标帧数" aria-describedby="count-est"> 帧</span>
+          </div>
+          <div class="hint" id="count-est">每集 1–3000 帧，基础抽帧每秒最多 2 帧</div>
+          <div class="rule-row">
+            <label><input type="radio" name="frame-rule" value="interval" id="fr-interval-radio"> 自定义间隔</label>
+            <span><input type="number" id="frame-interval" min="0.5" max="600" step="any" value="5" disabled aria-label="自定义间隔秒数" aria-describedby="interval-est"> 秒</span>
+          </div>
+          <div class="hint" id="interval-est">从第 0 秒开始，每 0.5–600 秒取一帧。超过 3000 帧时提示调整。</div>
           <span class="field-err" id="err-frame-rule"></span>
         </div>
         <div class="field">
@@ -212,6 +225,11 @@
         <button class="link-btn" id="frames-close">关闭 ✕</button>
       </span>
     </h3>
+    <nav id="frames-pages" class="frames-pages" aria-label="关键帧分页" hidden>
+      <button class="btn small" id="page-prev">上一页</button>
+      <select class="pdf-layout" id="page-select" aria-label="跳转到关键帧页"></select>
+      <button class="btn small" id="page-next">下一页</button>
+    </nav>
     <div id="frames-grid" class="frame-grid"></div>
     <div id="frames-big" class="viewer-big" hidden>
       <img id="big-img" alt="关键帧大图">

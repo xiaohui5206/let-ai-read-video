@@ -588,7 +588,40 @@ class IntervalRuleTests(unittest.TestCase):
             self.assertTrue(entry["frames_json"].endswith("frames.json"))
             self.assertNotIn("frames_error", entry)
 
-    def test_c03_run_interval_frames_truncates_over_hard_cap(self):
+    def test_interval_limit_and_progress(self):
+        self.assertEqual(webui.interval_points(1500, 0.5)[-1], 1499.5)
+        self.assertEqual(webui.interval_points(50.25, 0.5)[-1], 50)
+        with self.assertRaisesRegex(ValueError, "3001.*3000.*1 秒"):
+            webui.interval_points(1500.5, 0.5)
+        job = webui.Job("single", [URL], False, True,
+                        frame_rule={"type": "interval", "value": 0.5})
+        webui.update_progress(job, "✅ 完成")
+        self.assertEqual(job.progress["frames"]["percent"], 0)
+        webui.update_progress(job, "抽帧进度 1500/3000")
+        self.assertTrue(0 < job.progress["frames"]["percent"] < 99)
+
+    def test_interval_overflow_keeps_transcript_without_partial_frames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            video = root / "v.mp4"
+            video.touch()
+            (root / "manifest.json").write_text(json.dumps(
+                {"duration": 1501, "video_path": str(video)}), encoding="utf-8")
+            transcript = root / "transcript.txt"
+            transcript.write_text("ok", encoding="utf-8")
+            job = webui.Job("single", [URL], True, True,
+                            frame_rule={"type": "interval", "value": 0.5})
+            entry = {"ok": True, "run_dir": tmp, "transcript_txt": str(transcript)}
+            with mock.patch.object(webui, "_run_frames_step") as step:
+                webui.run_interval_frames(job, entry)
+                step.assert_not_called()
+            self.assertIn("3002", entry["frames_error"])
+            self.assertFalse((root / "interval_times.json").exists())
+            job.add_results([entry])
+            webui.annotate_artifact_status(job)
+            self.assertEqual(webui.summarize_artifact_status(job)[0], "partial")
+
+    def test_c03_run_interval_frames_covers_whole_video(self):
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp)
             (run_dir / "v.mp4").write_bytes(b"fake")
@@ -603,12 +636,16 @@ class IntervalRuleTests(unittest.TestCase):
             def fake_step(job_, cmd):
                 captured["times"] = json.loads(
                     (run_dir / "interval_times.json").read_text(encoding="utf-8"))
-                return {"ok": True, "count": 100, "frames_json": "x/frames.json"}
+                return {"ok": True, "count": 1200, "frames_json": "x/frames.json"}
 
             with mock.patch.object(webui, "_run_frames_step", side_effect=fake_step):
                 webui.run_interval_frames(job, entry)
-            # 600s / 0.5s = 1200 点 → 截断到 100（2fps/100 硬上限）
-            self.assertEqual(len(captured["times"]["times"]), 100)
+            self.assertEqual(len(captured["times"]["times"]), 1200)
+            self.assertEqual(captured["times"]["times"][-1]["t"], 599.5)
+            manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["frames"]["base_count"], 1200)
+            self.assertEqual(manifest["params"]["interval"], 0.5)
+            self.assertFalse(manifest["params"]["no_frames"])
 
 
 # ---------------------------------------------------------------- C02 产物级状态
@@ -982,8 +1019,16 @@ class ValidateRequestTests(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual(params["frame_rule"], {"type": "interval", "value": 5.0})
 
+    def test_custom_frame_limit(self):
+        for n in (1, 100, 101, 300, 3000):
+            params, err = webui.validate_job_request(
+                {"mode": "single", "url": URL, "want_frames": True,
+                 "frame_rule": {"type": "count", "value": str(n)}})
+            self.assertIsNone(err)
+            self.assertEqual(params["frame_rule"]["value"], n)
+
     def test_frame_rule_invalid_rejected(self):
-        for bad in ({"type": "count", "value": 0}, {"type": "count", "value": 101},
+        for bad in ({"type": "count", "value": 0}, {"type": "count", "value": 3001},
                     {"type": "count", "value": "abc"}, {"type": "interval", "value": 0.1},
                     {"type": "interval", "value": 601}, {"type": "bogus"}, "not-a-dict"):
             with self.subTest(rule=bad):

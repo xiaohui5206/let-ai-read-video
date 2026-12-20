@@ -187,6 +187,9 @@ def fmt_ts(seconds: float) -> str:
 
 # ---------------------------------------------------------------- 帧预算
 
+# 自动扫片沿用原有 100 帧预算。用户指定的首轮帧数独立设限，按视频逐集计算。
+CUSTOM_FRAME_LIMIT = 3000
+
 
 def frame_budget(duration: float, start=None, end=None) -> int:
     """抽帧预算（目标帧数上限）。
@@ -194,7 +197,7 @@ def frame_budget(duration: float, start=None, end=None) -> int:
     - 整片（start/end 均为空）：时长 ≤30s→30，≤60s→40，≤3min→60，≤10min→80，>10min→100；
     - 聚焦窗口（给了 start 或 end，缺省端点补 0 / duration）：
       窗口秒数 × 1fps 密度，下限 20、上限 100；
-    - 全局硬上限：按作用时长（整片=duration，窗口=窗口长）折算 2fps，且 ≤100 帧；
+    - 自动模式上限：按作用时长（整片=duration，窗口=窗口长）折算 2fps，且 ≤100 帧；
       硬上限最后应用，结果至少为 1。
     """
     d = max(0.0, float(duration or 0.0))

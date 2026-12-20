@@ -80,6 +80,19 @@ def _assert_xref_offsets_precise(testcase, data):
 @unittest.skipUnless(FFMPEG, "ffmpeg 不可用，跳过 PDF 结构测试")
 class FramesPdfTests(unittest.TestCase):
 
+    def test_streamed_pdf_matches_bytes_output_without_retaining_images(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = _make_run(Path(tmp))
+            index = run / "frames" / "frames.json"
+            items, _ = mkpdf.load_frame_items(index)
+            lazy, _ = mkpdf.read_frames(index, items, keep_data=False)
+            self.assertTrue(all("path" in fr and "data" not in fr for fr in lazy))
+            loaded, _ = mkpdf.read_frames(index, items)
+            expected = mkpdf.build_pdf(loaded, title="test")
+            path = run / "stream.pdf"
+            mkpdf.build_from_run_dir(run, path, title="test")
+            self.assertEqual(path.read_bytes(), expected)
+
     def test_pdf_structure_and_captions(self):
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = _make_run(Path(tmp))

@@ -1,11 +1,12 @@
 # 可分享的项目交接 / Shareable handover
 
-更新：2026-10-07。本文件是技术交接摘要，不包含私人原始聊天、令牌或用户测试媒体。
+2026-12-19 更新至 v2.2.0。本文归纳公开版本的功能、验证和维护入口。
 
 ## 入口与边界
 
 - 公开说明：根目录 README；版本差异：`docs/VERSION_NOTES.md`；更新记录：CHANGELOG。
-- 最新交接与 GitHub 提交版：`README10.md`；四项可靠性修复已完成，历史 README9 保留原记录。
+- 升级与回退见[更新说明](../更新说明.md)，实测结果见[验证记录](VALIDATION.md)。
+- 自定义基础帧数由 `scripts/common.py` 的 `CUSTOM_FRAME_LIMIT` 和 `webui/index.html` 的数字输入上限控制。变更限制时同步更新两处、独立脚本的兜底值、文案和边界测试。自动分档及追加轮次各自保留上限。
 - 用户界面：`启动WebUI.bat` → `scripts/launch_webui.py` → `scripts/webui.py`，仅本机 `127.0.0.1`。
 - CLI：`scripts/watch.py`；Agent：SKILL 的环境检查、处理、阅读、审查、补帧、回答步骤。
 - Web 生成文字稿和帧图，不自动做语义阅读总结。当前没有 DOCX 导出。
@@ -34,7 +35,7 @@ python scripts/setup.py --check --profile local
 
 单测使用标准库；真实回归需要 ffmpeg/ffprobe、转写包、small 模型。安装脚本联网；本地媒体和缓存可在所需组件/模型就绪后离线处理。不要把纯正弦波的转写管线测试当作识别准确率评测。
 
-当前完整验证为 245 项 Python、7 项 JS、38 项真实端到端断言。e2e 自动隔离临时产物/数据库，重启只影响测试库；手工隔离可用 Web `--runs-dir`，或设置 `VIDEO_WATCH_RUNS_DIR`。日常默认 `runs/` 不变，文件预览边界及实例复用随产物根目录检查。
+v2.2.0 已通过 284 项 Python 测试、12 项前端回归和 48 项真实端到端断言。端到端脚本自动隔离临时产物及数据库。手工测试可用 `--runs-dir` 或 `VIDEO_WATCH_RUNS_DIR` 设置独立目录，日常默认仍为 `runs/`。
 
 `runs/` 保存每视频产物、关键字/去重报告和任务 sqlite；`tools/` 保存本地工具，二者不进 Git。原帧保留与 UI 恢复是两项不同保证；恢复后需重新导出 PDF。关键词定位是句子中点估计，不是逐词时间。去重样本通过不能推导为所有视频都不会误判。
 

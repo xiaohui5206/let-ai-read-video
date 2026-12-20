@@ -61,7 +61,9 @@ try:
     parse_time = common.parse_time
     find_tool = common.find_tool
     runs_dir = common.runs_dir
+    CUSTOM_FRAME_LIMIT = common.CUSTOM_FRAME_LIMIT
 except Exception:  # pragma: no cover - 兜底分支
+    CUSTOM_FRAME_LIMIT = 3000
 
     def slugify(text, maxlen=40):
         """兜底 slug：保留中英文数字，其余折叠为 '-'，≤maxlen 字符。"""
@@ -422,7 +424,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--fps", type=float, default=None,
                     help="抽帧帧率上限，透传 frames.py（基础模式 frames.py 侧硬上限 2fps）")
     ap.add_argument("--budget", default=None, metavar="auto|N",
-                    help="帧预算：auto 或整数，透传 frames.py（默认 auto）")
+                    help=f"帧预算：auto（默认，最多 100）或 1–{CUSTOM_FRAME_LIMIT}，基础抽帧最高 2fps")
     ap.add_argument("--width", type=int, default=512,
                     help="抽帧宽度像素，等比缩放（默认 512；屏幕文字多建议 1024）")
     ap.add_argument("--mode", choices=["auto", "scene", "uniform"], default="auto",
@@ -845,6 +847,7 @@ def run_multi_episodes(args: argparse.Namespace, base: dict, dl_first: dict,
                 "ok": True,
                 "transcript_txt": result.get("transcript_txt"),
                 "frames_json": result.get("frames_json"),
+                "frame_count": result.get("frame_count"),
                 "review_json": result.get("review_json"),
                 "has_video": result.get("has_video"),
                 "has_audio": result.get("has_audio"),
@@ -886,7 +889,8 @@ def main() -> None:
         fail(f"--end ({args.end}) 必须大于 --start ({args.start})")
     if args.budget is not None and args.budget != "auto":
         try:
-            int(args.budget)
+            if not 1 <= int(args.budget) <= CUSTOM_FRAME_LIMIT:
+                fail(f"--budget 需为 auto 或 1–{CUSTOM_FRAME_LIMIT} 的整数")
         except ValueError:
             fail("--budget 必须是 auto 或整数")
     if args.step_timeout < 0:

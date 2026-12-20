@@ -264,6 +264,28 @@ def main():
         else:
             check("D 有帧被标记 dropped", False, "frames.json 无 dropped")
 
+        # ---- E：自定义抽帧必须越过旧 100 帧限制，验证索引、实图及末帧 ----
+        print("任务 E：指定 300 帧与每秒一帧")
+        dense = tmp / "dense.mp4"
+        ffmpeg(ff, ["-f", "lavfi", "-i", "testsrc2=size=128x72:rate=2:duration=150",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-g", "20", str(dense)])
+        for rule, value, expected, tail in (("count", 300, 300, 149.5), ("interval", 1, 150, 149)):
+            dense_id = post("/api/jobs", {
+                "mode": "single", "url": str(dense), "want_transcript": False, "want_frames": True,
+                "frame_rule": {"type": rule, "value": value}, "auto_pdf": True,
+            })["job_id"]
+            info = wait_job(dense_id)
+            check(f"E {rule} 完成", info["status"] == "done", str(info.get("error")))
+            result = info["results"][0]
+            created_runs.append(result["run_dir"])
+            index = Path(result["frames_json"])
+            frames = json.loads(index.read_text(encoding="utf-8"))
+            check(f"E {rule} 数量与索引一致", len(frames) == result["frame_count"] == expected)
+            check(f"E {rule} 全片覆盖", frames[0]["actual_t"] == 0 and frames[-1]["actual_t"] == tail)
+            check(f"E {rule} 图片齐全", all((index.parent / e["file"]).stat().st_size > 0 for e in frames))
+            pdf = next(Path(result["run_dir"]).glob("*关键帧.pdf"))
+            check(f"E {rule} 自动 PDF 页数", pdf.read_bytes().count(b"/Type /Page ") == expected // 6)
+
         # ---- T01：重启后任务在、运行中任务被标 interrupted ----
         print("T01：服务重启语义")
         listing = get("/api/jobs?limit=10")

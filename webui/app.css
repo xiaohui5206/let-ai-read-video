@@ -109,6 +109,24 @@ body {
 .btn[title]:disabled { cursor: help; }
 .btn.danger { color: var(--err); border-color: var(--err); }
 .settings-summary { margin-top: 8px; }
+.rule-row, .frame-estimate:not([hidden]) {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 6px; font-size: 13px; color: var(--muted);
+}
+.field .rule-row label { margin: 0; font-size: 14px; color: var(--text); cursor: pointer; }
+.rule-row:has(:checked) label { font-weight: 600; color: var(--accent); }
+.rule-row input[type="number"] { width: 88px; min-height: 34px; padding: 5px 8px; }
+.rule-row input:disabled { background: var(--bg); color: var(--muted); }
+.rule-row + .rule-row, .hint + .rule-row { border-top: 1px solid var(--border); padding-top: 10px; margin-top: 10px; }
+.frame-estimate {
+  margin-top: 10px; padding: 10px 12px; background: #F1F6FF;
+  border: 1px solid #D6E5FF; border-radius: var(--radius); font-variant-numeric: tabular-nums;
+}
+.frame-estimate > div { flex: 1 1 200px; }
+.frame-estimate strong { color: var(--accent-hover); }
+.frame-estimate.warn { background: var(--warn-bg); border-color: var(--warn-border); }
+.frame-estimate.warn strong, .result-row .frame-notice { color: var(--warn-text); }
+#estimate-note:not(:empty) { margin-top: 3px; font-size: 12.5px; }
 .settings-toggle {
   display: none;
   width: 100%;
@@ -235,8 +253,13 @@ body {
 }
 .overlay .panel h3 { margin: 0 0 12px; font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
 /* ---- 帧图网格与看图（U08） ---- */
-.frame-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; }
+.frames-pages:not([hidden]) {
+  display: flex; justify-content: center; align-items: center; gap: 8px; flex-wrap: wrap;
+  position: sticky; top: -16px; background: var(--card); padding: 8px 0; z-index: 1;
+}
+.frame-grid:not([hidden]) { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; }
 .thumb {
+  padding: 0; text-align: left; color: inherit; font: inherit;
   border: 1px solid var(--border);
   border-radius: 6px;
   overflow: hidden;

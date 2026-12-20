@@ -29,6 +29,19 @@ def result_from_stdout(text: str) -> dict:
 
 
 class PointPlanningTests(unittest.TestCase):
+    def test_custom_budget_covers_all_3000_frames_of_two_fps_video(self):
+        points = frames.plan_points("auto", [1.2, 300.1, 1200], 0, 1500, 3000)
+        self.assertEqual([t for t, _ in points], [i / 2 for i in range(3000)])
+        self.assertEqual(frames.frame_budget(1500), 100)
+
+    def test_large_custom_count_with_scenes_keeps_spacing_and_tail(self):
+        scenes = [i + 0.6 for i in range(300)]
+        points = frames.plan_points("auto", scenes, 0, 300, 300)
+        self.assertEqual(len(points), 300)
+        self.assertIn("scene", {source for _, source in points})
+        self.assertGreater(points[-1][0], 299)
+        self.assertTrue(all(b[0]-a[0] >= frames.MIN_GAP for a, b in zip(points, points[1:])))
+
     def test_auto_reserves_uniform_backbone_and_covers_tail(self) -> None:
         scenes = [float(i) for i in range(1, 21)]
         points = frames.plan_points("auto", scenes, 0.0, 100.0, 10)
@@ -106,6 +119,32 @@ class TimesSpecTests(unittest.TestCase):
 
 
 class ExtractionAndIndexTests(unittest.TestCase):
+    def test_incomplete_batch_cleans_up_and_retries_individually(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            items = [{"path": Path(tmp) / f"{i}.jpg", "requested_t": i, "width": 512}
+                     for i in range(4)]
+
+            def fake_run(cmd, **kwargs):
+                Path(cmd[-1].replace("%03d", "000")).write_bytes(b"partial")
+                return SimpleNamespace(returncode=0, stderr="incomplete")
+
+            def retry(ffmpeg, video, t, width, path):
+                path.write_bytes(b"retry")
+                return True, "", t
+
+            with mock.patch.object(frames.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(frames, "extract_one", side_effect=retry):
+                result = frames.extract_batch("ffmpeg", "v.mp4", items)
+            self.assertEqual([row[2] for row in result], list(range(4)))
+            self.assertEqual(set(Path(tmp).iterdir()), {item["path"] for item in items})
+            self.assertTrue(all(item["path"].read_bytes() == b"retry" for item in items))
+
+    def test_reserve_time_checks_both_neighbors_and_retains_request_order(self):
+        points = [{"t": t} for t in (1.5, 1.25, 2.75, 2, 0.75, 0.5)]
+        kept, skipped = frames.dedupe_target_points(points, [3, 1], 0.5)
+        self.assertEqual([p["t"] for p in kept], [0.5, 1.5, 2])
+        self.assertEqual(skipped, 3)
+
     def test_loading_existing_index_preserves_four_fps_entries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "frames.json"

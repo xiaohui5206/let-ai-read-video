@@ -21,6 +21,7 @@ stdout 最后一行：RESULT_JSON: {"ok": true, "pdf": ..., "pages": N,
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
@@ -154,7 +155,7 @@ def load_frame_items(frames_json):
     return items, skipped
 
 
-def read_frames(frames_json, items):
+def read_frames(frames_json, items, *, keep_data=True):
     """逐帧读 JPEG 字节并解析尺寸；单帧失败跳过记日志。返回 (frames, skipped)。"""
     frames = []
     skipped = 0
@@ -177,7 +178,8 @@ def read_frames(frames_json, items):
             log(f"跳过 {item['file']}: {exc}")
             skipped += 1
             continue
-        frames.append({"data": data, "w": width, "h": height, "t": item["t"]})
+        source = {"data": data} if keep_data else {"path": path}
+        frames.append({**source, "w": width, "h": height, "t": item["t"]})
     return frames, skipped
 
 
@@ -217,8 +219,8 @@ def _num(v):
     return s if s else "0"
 
 
-def build_pdf(frames, per_page=6, title=None):
-    """frames: [{data, w, h, t}]（已排序）→ 完整 PDF bytes。
+def build_pdf(frames, per_page=6, title=None, *, output=None):
+    """按时间排序的帧写到二进制流。未指定流时保留原有的 bytes 返回值。
 
     per_page ∈ {1, 2, 6}（U12 版式）；首页顶部带标题条（title 已是 ASCII），
     每页底部页码 "Page N / M"（ASCII，内置 Helvetica）。
@@ -295,34 +297,39 @@ def build_pdf(frames, per_page=6, title=None):
         objects[content_num] = (b"<< /Length " + str(len(stream)).encode("ascii")
                                 + b" >>\nstream\n" + stream + b"\nendstream")
 
-    for gi, fr in enumerate(frames):
-        objects[img_base + gi] = (
-            f"<< /Type /XObject /Subtype /Image /Width {fr['w']} /Height {fr['h']} "
-            f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode "
-            f"/Length {len(fr['data'])} >>\nstream\n"
-        ).encode("ascii") + fr["data"] + b"\nendstream"
-
-    return _serialize(objects)
+    out = io.BytesIO() if output is None else output
+    _serialize(objects, frames, img_base, out)
+    if output is None:
+        return out.getvalue()
 
 
-def _serialize(objects):
+def _serialize(objects, frames, img_base, out):
     """按对象号升序写出，xref 表字节偏移精确，trailer + %%EOF 完整。"""
-    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    out.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
     offsets = {}
     for num in sorted(objects):
-        offsets[num] = len(out)
-        out += f"{num} 0 obj\n".encode("ascii")
-        out += objects[num]
-        out += b"\nendobj\n"
-    xref_pos = len(out)
-    size = max(objects) + 1
+        offsets[num] = out.tell()
+        out.write(f"{num} 0 obj\n".encode("ascii"))
+        out.write(objects[num])
+        out.write(b"\nendobj\n")
+    # 数千张 JPEG 逐张写入，避免在内存中同时保留原图和整个 PDF。
+    for num, fr in enumerate(frames, img_base):
+        data = fr["data"] if "data" in fr else fr["path"].read_bytes()
+        offsets[num] = out.tell()
+        out.write((f"{num} 0 obj\n"
+                   f"<< /Type /XObject /Subtype /Image /Width {fr['w']} /Height {fr['h']} "
+                   f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode "
+                   f"/Length {len(data)} >>\nstream\n").encode("ascii"))
+        out.write(data)
+        out.write(b"\nendstream\nendobj\n")
+    xref_pos = out.tell()
+    size = img_base + len(frames)
     lines = [f"xref\n0 {size}\n", "0000000000 65535 f \n"]
     for n in range(1, size):
         lines.append(f"{offsets[n]:010d} 00000 n \n")
-    out += "".join(lines).encode("ascii")
-    out += (f"trailer\n<< /Size {size} /Root 1 0 R >>\n"
-            f"startxref\n{xref_pos}\n%%EOF\n").encode("ascii")
-    return bytes(out)
+    out.write("".join(lines).encode("ascii"))
+    out.write((f"trailer\n<< /Size {size} /Root 1 0 R >>\n"
+               f"startxref\n{xref_pos}\n%%EOF\n").encode("ascii"))
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +347,7 @@ def build_from_run_dir(run_dir, out_path, per_page=6, title=None):
     items, skipped = load_frame_items(frames_json)
     if not items:
         raise ValueError("frames.json 中没有可用帧")
-    frames, read_skipped = read_frames(frames_json, items)
+    frames, read_skipped = read_frames(frames_json, items, keep_data=False)
     skipped += read_skipped
     if not frames:
         raise ValueError("所有帧均不可用（读取或解析失败）")
@@ -353,11 +360,11 @@ def build_from_run_dir(run_dir, out_path, per_page=6, title=None):
         except (OSError, json.JSONDecodeError):
             pass
         title = _ascii_title(raw_title, datetime.now().strftime("%Y-%m-%d"))
-    pdf_bytes = build_pdf(frames, per_page=per_page, title=title)
     out_path = Path(out_path)
     tmp = out_path.with_name(out_path.name + ".tmp")   # 原子写：先 .tmp 再 replace
     try:
-        tmp.write_bytes(pdf_bytes)
+        with tmp.open("wb") as stream:
+            build_pdf(frames, per_page=per_page, title=title, output=stream)
         os.replace(tmp, out_path)
     finally:
         if tmp.exists():
